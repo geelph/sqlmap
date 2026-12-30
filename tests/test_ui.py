@@ -119,12 +119,11 @@ class TestArgparseBackend(unittest.TestCase):
         self.assertEqual(ui._optValueType(url), "string")
         self.assertIn("--url", ui._optionLabel(url))
 
-    def test_int_type_and_choices(self):
+    def test_int_type(self):
         opts = ui._groupOptions(self.group)
         by_dest = dict((ui._optDest(o), o) for o in opts)
         level = by_dest["level"]
         self.assertEqual(ui._optValueType(level), "int")
-        self.assertEqual(ui._optChoices(level), [1, 2, 3])
 
     def test_store_true_takes_no_value(self):
         opts = ui._groupOptions(self.group)
@@ -164,18 +163,18 @@ class TestParseTarget(unittest.TestCase):
 
     def test_multiline_body_is_left_intact(self):
         result = ui.parseTarget("POST / HTTP/1.1\nHost: www.target.com\nContent-Type: multipart/form-data; boundary=X\n\n--X\nContent-Disposition: form-data; name=\"a\"\n\n1\n--X--")
-        filename = result["options"]["requestFile"]
-        try:
-            with open(filename) as f:
-                self.assertIn("\n\n1\n--X--", f.read())
-        finally:
-            os.remove(filename)
+        self.assertEqual(result["options"], {"url": "http://www.target.com/", "data": "--X\nContent-Disposition: form-data; name=\"a\"\n\n1\n--X--", "headers": "Content-Type: multipart/form-data; boundary=X"})
+        self.assertEqual(result["parameters"], [])
+
+    def test_curl_form(self):
+        result = ui.parseTarget("curl http://t/ -F a=1 --form 'b=x y'")["options"]
+        boundary = re.search(r"\AContent-Type: multipart/form-data; boundary=(\S+)\Z", result["headers"]).group(1)
+        self.assertEqual(result["data"].split("--%s" % boundary), ["", "\nContent-Disposition: form-data; name=\"a\"\n\n1\n", "\nContent-Disposition: form-data; name=\"b\"\n\nx y\n", "--"])
 
     def test_request_method(self):
         self.assertEqual(ui.parseTarget("PUT / HTTP/1.1\nHost: t\n\na=1")["options"], {"url": "http://t/", "method": "PUT", "data": "a=1"})
         result = ui.parseTarget("POST / HTTP/2\nHost: t\n\na=1\nb=2")
-        os.remove(result["options"].pop("requestFile"))
-        self.assertEqual((result["options"], result["url"], result["method"]), ({"forceSSL": True}, "https://t/", "POST"))
+        self.assertEqual((result["options"], result["method"]), ({"url": "https://t/", "data": "a=1\nb=2"}, "POST"))
 
     def test_curl(self):
         result = ui.parseTarget("curl 'https://www.target.com/api' \\\n  -XPUT -H 'Cookie: a=1' -b 'b=2' --data-raw $'{\"a\":\"it\\'s \\u0021\"}' --compressed -o /dev/null")
@@ -212,7 +211,7 @@ class TestParseTarget(unittest.TestCase):
         self.assertEqual(ui.parseTarget("$ curl t -G -d a=1 -d b=2")["options"], {"url": "http://t?a=1&b=2"})
         self.assertEqual(ui.parseTarget("curl --url http://t/?id=1 --get -d a=1")["options"], {"url": "http://t/?id=1&a=1"})
         self.assertEqual(ui.parseTarget("curl --url=http://t/?id=1 --get --data=a=1")["options"], {"url": "http://t/?id=1&a=1"})
-        for text in ("curl http://t/ -X", "curl http://t/ http://u/", "curl -s", "curl http://t/ -F a=1", "curl http://t/ -d @a"):
+        for text in ("curl http://t/ -X", "curl http://t/ http://u/", "curl -s", "curl http://t/ -F a=@b", "curl http://t/ -d @a"):
             self.assertRaises(ui.UIException, ui.parseTarget, text)
 
     def test_curl_values_are_never_a_target(self):
@@ -246,6 +245,8 @@ class TestParseTarget(unittest.TestCase):
             self.assertEqual(ui.quoteArgument("http://t/a,b=%20+c@d:1"), "http://t/a,b=%20+c@d:1")
             groups = [{"options": [{"dest": "url", "flag": "-u", "type": "string", "default": None}, {"dest": "tor", "flag": "--tor", "type": "bool", "default": None}]}]
             self.assertEqual(ui.buildCommand(groups, {"tor": True, "url": "http://t/?a&b"}), "./sqlmap.py -u 'http://t/?a&b' --tor --batch")
+            groups = [{"options": [{"dest": "headers", "flag": "--headers", "type": "string", "default": None}]}]
+            self.assertEqual(ui.buildCommand(groups, {"headers": "A: 1\r\nB: 2\n"}), r"./sqlmap.py --headers 'A: 1\nB: 2' --batch")
         finally:
             ui.IS_WIN = saved
 
@@ -311,7 +312,7 @@ class TestParseTarget(unittest.TestCase):
         ):
             result = ui.parseTarget(text)
             self.assertEqual((result["kind"], result["url"], result["count"]), (kind, url, 1), text)
-        for text in ("target", "foo://bar", "www.target.com foo", "a.com\nb.com", "http://t/\nfoo"):
+        for text in ("target", "foo://bar", "www.target.com foo", "a.com\nfoo bar", "http://t/\nfoo"):
             self.assertRaises(ui.UIException, ui.parseTarget, text)
 
         result = ui.parseTarget("http://t/?id=1\n\n https://t/?id=2 \n")
@@ -322,6 +323,13 @@ class TestParseTarget(unittest.TestCase):
                 self.assertEqual(f.read(), "http://t/?id=1\nhttps://t/?id=2")
         finally:
             os.remove(filename)
+
+        for text, expected in (("http://t/?id=1 http://t/?id=2", "http://t/?id=1\nhttp://t/?id=2"), ("a.com/?id=1\n10.0.0.1:8080/x", "http://a.com/?id=1\nhttp://10.0.0.1:8080/x")):
+            result = ui.parseTarget(text)
+            with open(result["options"]["bulkFile"]) as f:
+                self.assertEqual((result["kind"], result["count"], f.read()), ("list", 2, expected))
+            os.remove(result["options"]["bulkFile"])
+        self.assertEqual(ui.parseTarget("http://t/?q=a b&id=1")["kind"], "url")
 
     def test_parameters(self):
         self.assertEqual(ui.getParameters("http://t/?a=1&b&a=2&c=", "a=1&a=2&d=x=y"), [("GET", "a"), ("GET", "c"), ("POST", "a"), ("POST", "d")])
@@ -497,6 +505,91 @@ class TestModel(unittest.TestCase):
         self.assertIsNone(ui.buildModel([failed, page])[0]["tables"]["shop"]["users"]["message"])
         self.assertEqual(ui.buildModel([_Job("search", [], [("CRITICAL", "not possible")], col="a")])[0]["found"]["message"], "not possible")
 
+    def test_outcome(self):
+        redirect = (CONSOLE_LOG_LEVEL, "got a 302 redirect to 'http://t/login?token=a'. Do you want to follow? [Y/n] Y")
+        nothing = ("CRITICAL", "all tested parameters do not appear to be injectable")
+        for log, values, state, kind in (
+            ([("INFO", "checking if the target is protected by some kind of WAF/IPS"), nothing], {}, "clean", None),
+            ([redirect, nothing], {}, "inconclusive", "redirect"),
+            ([redirect, nothing], {"url": "http://t/login/"}, "clean", None),
+            ([(CONSOLE_LOG_LEVEL, "got a 302 redirect to 'http://t/thanks'. Do you"), nothing], {"data": "a=1"}, "clean", None),
+            ([("WARNING", "the web server responded with an HTTP error code (500) which could"), nothing], {}, "inconclusive", "error"),
+            ([("CRITICAL", "heuristics detected that the target is protected by some kind of WAF/IPS"), nothing], {}, "inconclusive", "waf"),
+            ([("CRITICAL", "unable to connect to the target URL")], {}, "failed", None),
+            ([], {"direct": "mysql://h"}, "connected", None),
+        ):
+            job = _Job("scan", [], log)
+            job.values = dict({"url": "http://t/?id=1"}, **values)
+            outcome = ui.buildModel([job])[0]["outcome"]
+            self.assertEqual((outcome["state"], outcome["kind"]), (state, kind), log)
+            self.assertNotIn("token=a", outcome["reason"] or "")
+
+        for status, state in (("stopped", "stopped"), ("running", "running"), ("failed", "failed")):
+            job = _Job("scan", [], url="http://t/")
+            job.status = status
+            self.assertEqual(ui.buildModel([job])[0]["outcome"]["state"], state)
+
+    def test_scope(self):
+        begin = lambda i, url: (CONSOLE_LOG_LEVEL, "[%d/4] URL:\nGET %s\ndo you want to test this URL? [Y/n/q]\n> Y" % (i, url))
+        handle, filename = tempfile.mkstemp()
+        os.write(handle, b"http://t/?a=1\nhttp://t/?b=1\nhttp://t/?c=1\nhttp://t/?d=1\nhttp://t/?e=1")
+        os.close(handle)
+        try:
+            log = [begin(1, "http://t/?a=1"), ("ERROR", "all tested parameters do not appear to be injectable. Try, skipping to the next target"), begin(2, "http://t/?b=1"), ("ERROR", "unable to connect, skipping to the next target"),
+                   begin(3, "http://t:80/?c=1"), (CONSOLE_LOG_LEVEL, "GET parameter 'c' is vulnerable. Do you want to keep testing the others (if any)? [y/N] N"), ("INFO", "skipping 'http://t/?d=1'")]
+            data = [("TARGET", {"url": "http://t/", "query": "c=1", "data": None}), ("TECHNIQUES", [{"place": "GET", "parameter": "c", "data": []}])]
+            model = ui.buildModel([_Job("scan", data, log, bulkFile=filename)])[0]
+        finally:
+            os.remove(filename)
+        self.assertEqual([(_["status"], _["message"], _["index"]) for _ in model["scope"]], [("clean", None, None), ("failed", "unable to connect", None), ("injectable", None, 0), ("skipped", None, None), ("untested", None, None)])
+        self.assertEqual(model["outcome"]["state"], "vulnerable")
+
+    def test_request(self):
+        def lines(target, place, name, payload, **options):
+            result = ui.describeRequest(dict({"data": None}, **target), {"place": place, "parameter": name}, payload, options)
+            return ["".join("[%s]" % text if kind == "mark" else text for kind, text in line) for line in result["lines"]], result["curl"]
+
+        secret = ui.MASK
+        url = {"url": "http://t/a?q=x%20y&id=5&token=T"}
+
+        # Note: rest of the request has to be the one of this run, not of the one inside of the session
+        shown, curl = lines(url, "GET", "id", "id=5 AND 1=1&token=OLD", cookie="sid=S; b=1", headers="X-Api-Key: K\\nX-Foo: bar", authCred="u:P")
+        self.assertEqual(shown, ["GET /a?q=x y&id=5[ AND 1=1]&token=%s HTTP/1.1" % secret, "Host: t", "X-Api-Key: %s" % secret, "X-Foo: bar", "Cookie: sid=%s; b=%s" % (secret, secret), "Authorization: Basic %s" % secret])
+        self.assertEqual(curl, "curl 'http://t/a?q=x%20y&id=5%20AND%201=1&token=T' -H 'X-Api-Key: K' -H 'X-Foo: bar' -b 'sid=S; b=1' -u 'u:P'")
+
+        shown, curl = lines({"url": "http://t/"}, "Cookie", "id", "sid=S; id=1;SELECT 1#; c=2", cookie="sid=S; id=1; c=2")
+        self.assertEqual((shown[-1], curl), ("Cookie: sid=%s; id=1[;SELECT 1#]; c=%s" % (secret, secret), "curl 'http://t/' -b 'sid=S; id=1%3BSELECT%201%23; c=2'"))
+
+        shown, curl = lines({"url": "http://t/", "data": '{"a": "x", "password": "P"}'}, "(custom) POST", "JSON a", '{"a": "x\' AND 1", "password": "P"}', method="PUT")
+        self.assertEqual((shown[0], shown[-1]), ("PUT / HTTP/1.1", '{"a": "x[\' AND 1]", "password": "%s"}' % secret))
+        self.assertIn("-X 'PUT' -H 'Content-Type: application/json' --data-raw '{\"a\": \"x'\\'' AND 1\"", curl)
+
+        shown, curl = lines({"url": "http://t/x/1?a=b"}, "URI", "URL path", "http://t/x/1 AND 1=1?a=b")
+        self.assertEqual((shown[0], curl), ("GET /x/1[ AND 1=1]?a=b HTTP/1.1", "curl 'http://t/x/1%20AND%201=1%3Fa=b'".replace("%3F", "?")))
+
+        shown, curl = lines({"url": "http://t/"}, "(custom) HEADER", "X-Id", "X-Id,1' AND 'a,b", headers="X-Id: 1*", tamper="space2comment")
+        self.assertEqual((shown[-1], curl), ("X-Id: 1[' AND 'a,b]", None))
+        self.assertIsNone(ui.describeRequest({"url": "mysql://", "data": None}, {"place": "GET", "parameter": "a"}, "a=1", {}))
+
+    def test_secrets(self):
+        for text, expected in (
+            ("http://t/?monkey=1&access_token=a b&x=1", "http://t/?monkey=1&access_token=%s&x=1"),
+            ("--X\r\nContent-Disposition: form-data; name=\"pass\"\r\n\r\nabc\r\n--X--", "--X\r\nContent-Disposition: form-data; name=\"pass\"\r\n\r\n%s\r\n--X--"),
+            ("<a><password>b</password></a>", "<a><password>%s</password></a>"),
+            ('{"id": 1, "pin": 1234}', '{"id": 1, "pin": %s}'),
+            ("http://joe:pwd@t/?mail=a@b", "http://%s@t/?mail=a@b"),
+            ("http://t/?x=eyJhbGciOi.eyJzdWIi.abc-1&author=joe", "http://t/?x=%s&author=joe"),
+        ):
+            self.assertEqual(ui.maskSecrets(text), expected % ui.MASK)
+        document = "- x\n\n```http\nGET /?id=1 AND 1=1&key=a b HTTP/1.1\nCookie: id=2 OR 1=1; sid=b\nAuthorization: Basic x\n```\n\nAuthorization: y"
+        self.assertEqual(ui.maskSecrets(document, ["id"], True), "- x\n\n```http\nGET /?id=1 AND 1=1&key=%s HTTP/1.1\nCookie: id=2 OR 1=1; sid=%s\nAuthorization: %s\n```\n\nAuthorization: y" % ((ui.MASK,) * 3))
+
+    def test_privileges(self):
+        model = lambda dbms, **values: ui.buildModel([_Job("scan", [("IS_DBA", dbms == "SQLite")], [("INFO", "the back-end DBMS is %s" % dbms), ("CRITICAL", "it is protected by some kind of WAF/IPS")], url="http://t/", **values)])[0]["info"]
+        self.assertNotIn("IS_DBA", model("SQLite"))
+        self.assertIsNone(model("MySQL")["IS_DBA"])                        # Note: blocked, hence not known
+        self.assertIs(model("MySQL", tamper="space2comment")["IS_DBA"], False)
+
     def test_proof(self):
         for header, verdict, proven in (("proved exploitation of the following injection point(s)", "**PROVEN** - x", True), ("could NOT prove exploitation of the reported injection point(s)", "**NOT PROVEN** - x", False)):
             model, _ = ui.buildModel([_Job("proof", [], [(CONSOLE_LOG_LEVEL, "sqlmap %s:\n---\n## Parameter `id` (GET)\n\n%s\n---" % (header, verdict))])])
@@ -507,6 +600,7 @@ class TestWorkspace(unittest.TestCase):
     def _workspace(self, **options):
         class _Directory(object):
             directory = "/tmp"
+            groups = [{"options": [{"dest": dest, "flag": flag, "type": kind, "default": None} for dest, flag, kind in (("url", "-u", "string"), ("cookie", "--cookie", "string"), ("proxy", "--proxy", "string"), ("proof", "--proof", "bool"), ("tamper", "--tamper", "string"), ("randomAgent", "--random-agent", "bool"), ("headers", "--headers", "string"))]}]
         return ui.Workspace(_Directory(), options)
 
     def test_base_options(self):
@@ -580,8 +674,58 @@ class TestWorkspace(unittest.TestCase):
         report = ui.createReport(workspace)
         self.assertNotIn("<script", report)
         self.assertGreater(report.count("&lt;script&gt;"), 8)
+        self.assertIn("Proven by sqlmap", report)
         for template in ("## %s", "- %s", "**%s**", "`%s`", "| %s |\n| --- |\n| %s |", "```http\n%s\n```", "```http\n%s", "`%s", "| %s"):
             self.assertNotIn("<script", ui.renderMarkdown(template.replace("%s", evil)))
+
+    def test_report(self):
+        def _report(dba, *data, **options):
+            log = options.pop("log", [])
+            options = dict({"url": "http://t/?id=1&token=abc", "cookie": "sid=def", "proxy": "http://10.1.1.1"}, **options)
+            workspace = self._workspace(**options)
+            workspace.jobs = [_Job("scan", list(data) + ([("IS_DBA", dba)] if data else []), log, **options)]
+            workspace.jobs[0].started, workspace.jobs[0].ended, workspace.jobs[0].stopped = 1, 63, False
+            workspace.model = lambda: ui.buildModel(workspace.jobs)[0]
+            return ui.createReport(workspace)
+
+        data = (("TARGET", {"url": "http://t/", "query": "id=1&token=abc", "data": None}), ("TECHNIQUES", [{"place": "GET", "parameter": "id", "data": [{"technique": "time-based blind", "payload": "id=1 AND SLEEP(5)"}, {"technique": "UNION query", "payload": "id=1 UNION ALL SELECT 1"}]}]))
+        report = _report(True, *data)
+        for value in ("<b>sqlmap</b>", ui.VERSION_STRING, ui.SITE, "Found by sqlmap", '<div class="score Critical">9.8</div>', "1 min 2 s", "4 techniques".replace("4", "2")):
+            self.assertIn(value, report)
+        self.assertLess(report.index("UNION ALL"), report.index("SLEEP(5)"))
+        command = report[report.index("Repeat it with sqlmap"):]
+        self.assertIn("--cookie", command)
+        for value in ("abc", "def", "10.1.1.1"):
+            self.assertNotIn(value, command)
+        self.assertNotIn("token=abc", report)
+        self.assertIn('<div class="score High">8.2</div>', _report(False, *data))
+        self.assertIn("Nothing found by sqlmap", _report(False))
+        self.assertIn("tamper script", _report(False, log=[("INFO", "bypassed the WAF/IPS by using tamper script 'space2comment' (with a non-scanner User-Agent)")], *data))
+        self.assertNotIn("1 min 2 s", _report(False, log=[("INFO", "resuming back-end DBMS 'mysql' ")], *data))
+        self.assertIn("Cookies or credentials", _report(False, headers="Authorization: Bearer x", *data))
+        self.assertNotIn('<span class="clean">', _report(False, log=[("WARNING", "the web server responded with an HTTP error code (500) which could"), ("WARNING", "GET parameter 'id' does not seem to be injectable")]))
+
+        report = _report(False, log=[("CRITICAL", "could not connect")], url=None, direct="mysql://root:pwd@h/db")
+        for value in ("Connection to the database failed", "Could not connect"):
+            self.assertIn(value, report)
+        for value in ("was connected directly", "pwd"):
+            self.assertNotIn(value, report)
+
+    def test_bypass(self):
+        # Note: without the tamper script used by sqlmap itself, request would be blocked
+        log = [("INFO", "bypassed the WAF/IPS by using tamper script 'space2comment' (with a non-scanner User-Agent)")]
+        target = [("TARGET", {"url": "http://t/", "query": "id=1", "data": None}), ("TECHNIQUES", [{"place": "GET", "parameter": "id", "data": [{"technique": "UNION query", "payload": "id=1 UNION SELECT 1"}]}])]
+        for log, expected in ((log, None), ([], "curl 'http://t/?id=1%20UNION%20SELECT%201'")):
+            model = ui.buildModel([_Job("scan", target, log, url="http://t/?id=1")])[0]
+            self.assertEqual(model["targets"][0]["injections"][0]["data"][0]["request"]["curl"], expected)
+
+    def test_severity_of_multiple_targets(self):
+        data = []
+        for name, admin in (("a", False), ("b", True), ("c", False)):
+            data.extend([("TARGET", {"url": "http://t/%s" % name, "query": "id=1", "data": None}), ("TECHNIQUES", [{"place": "GET", "parameter": "id", "data": []}]), ("IS_DBA", admin)])
+        model = ui.buildModel([_Job("scan", data, bulkFile="x")])[0]
+        self.assertEqual([_["severity"]["rating"] for _ in model["targets"]], ["High", "Critical", "High"])
+        self.assertEqual(model["severity"]["rating"], "Critical")
 
 
 @unittest.skipIf(tui.curses is None, "missing 'curses'")
@@ -758,9 +902,36 @@ class TestJobs(unittest.TestCase):
         self.assertIs(workspace.model(), workspace.model())
         self.assertIsNone(workspace.rows("shop", "users"))
         api.DataStore.current_db.execute("INSERT INTO data VALUES(NULL, ?, ?, ?, ?)", (job.taskid, 1, api.CONTENT_TYPE.DUMP_TABLE, json.dumps({"__infos__": {"db": "shop", "table": "users", "count": 3}, "id": {"length": 2, "values": ["1", "2", "3"]}})))
-        self.assertEqual(workspace.rows("shop", "users"), {"columns": ["id"], "rows": [["1"], ["2"], ["3"]], "total": 3, "first": 1, "where": None})
+        self.assertEqual(workspace.rows("shop", "users"), {"columns": ["id"], "rows": [["1"], ["2"], ["3"]], "numbers": [1, 2, 3], "total": 3, "first": 1, "where": None})
         self.assertEqual(workspace.rows("shop", "users", 1, 1)["rows"], [["2"]])
         self.assertEqual(workspace.rows("shop", "users", 1, None)["rows"], [["2"], ["3"]])
+
+    def test_retrieved_file(self):
+        workspace = self._workspace(url="http://t/?id=1")
+        job = workspace.action("file", value="/etc/passwd")
+        self.assertRaises(ui.UIException, workspace.file, job.jobid)
+        filename = os.path.join(self.engine.directory, "_etc_passwd")
+        with open(filename, "wb") as f:
+            f.write(b"root\x00\xff\n")
+        api._storeData(api.DataStore.current_db, job.taskid, ["%s (same file)" % filename], api.CONTENT_STATUS.COMPLETE, api.CONTENT_TYPE.FILE_READ)
+        self.assertEqual(workspace.file(job.jobid), b"root\x00\xff\n")
+        os.remove(filename)
+        self.assertRaises(ui.UIException, workspace.file, job.jobid)
+        self.assertRaises(ui.UIException, workspace.file, None)
+
+    def test_sorted_and_filtered_rows(self):
+        workspace = self._workspace(url="http://t/?id=1")
+        job = workspace.action("dump", "shop")
+        self.assertEqual((job.label, job.options["dumpTable"], job.options["db"], job.options.get("tbl")), ("Everything in shop", True, "shop", None))
+        for table, names in (("users", ["Bob", " ", "alice", "10"]), ("cards", ["1", "2", "3", "4"])):
+            api._storeData(api.DataStore.current_db, job.taskid, {"__infos__": {"db": "shop", "table": table, "count": 4}, "id": {"length": 2, "values": ["1", "2", "10", "9"]}, "name": {"length": 5, "values": names}}, api.CONTENT_STATUS.COMPLETE, api.CONTENT_TYPE.DUMP_TABLE)
+        rows = lambda **kwargs: workspace.rows("shop", "users", **kwargs)
+        self.assertEqual([_[0] for _ in rows(sort="id")["rows"]], ["1", "2", "9", "10"])
+        self.assertEqual([_[1] for _ in rows(sort="name", reverse=True)["rows"]], ["Bob", "alice", "10", None])
+        self.assertEqual(rows(sort="id", offset=2)["numbers"], [4, 3])
+        self.assertEqual((rows(text="ALI")["numbers"], rows(text="ALI")["total"], rows(text="nothing")["total"]), ([3], 1, 0))
+        self.assertEqual(rows(sort="missing")["numbers"], [1, 2, 3, 4])
+        self.assertEqual(workspace.rows("shop", "cards")["total"], 4)
 
     def test_scan(self):
         self.engine.groups = [{"options": [{"dest": "url", "flag": "--url", "type": "string", "default": None}, {"dest": "getDbs", "flag": "--dbs", "type": "bool", "default": None}]}]
@@ -770,11 +941,43 @@ class TestJobs(unittest.TestCase):
         self.assertIs(self.engine.get(workspace.id), workspace)
         self.assertRaises(ui.UIException, self.engine.get, "foo")
 
+    def test_remembered(self):
+        # output directory is the same for all pages of a host, hence each one has to be remembered separately
+        saved = paths.SQLMAP_OUTPUT_PATH
+        try:
+            paths.SQLMAP_OUTPUT_PATH = os.path.join(self.engine.directory, "out")
+            os.makedirs(os.path.join(paths.SQLMAP_OUTPUT_PATH, "t"))
+
+            class _Workspace(object):
+                multiple = False
+
+                def __init__(self, url, vulnerable, state):
+                    self.options = {"url": url}
+                    self._model = {"targets": [{"url": url, "data": None, "injections": [{}], "info": {}}] if vulnerable else [], "outcome": {"state": state}, "info": {"DBMS": "MySQL >= 5.6"}, "tables": {"a": {"b": {"loaded": 1}, "c": {"loaded": 0}}}}
+
+                def model(self):
+                    return self._model
+
+            ui.rememberTargets(_Workspace("http://t/a?id=1", True, "vulnerable"))
+            ui.rememberTargets(_Workspace("http://t/b?id=1", False, "clean"))
+            ui.rememberTargets(_Workspace("http://t/c?id=1", False, "running"))
+            ui.rememberTargets(_Workspace("http://gone/?id=1", False, "clean"))
+            ui.rememberTargets(_Workspace("http://t/a?id=1", False, "stopped"))
+            result = dict((_["url"], (_["vulnerable"], _["dbms"], _["dumps"])) for _ in ui.getHistory())
+            self.assertEqual(result, {"http://t/a?id=1": (True, "MySQL", 1), "http://t/b?id=1": (False, None, 0)})
+
+            for content in ("", "{", "[1]", '[{"url": "x"}]'):
+                with open(os.path.join(paths.SQLMAP_OUTPUT_PATH, ui.HISTORY_FILE), "w") as f:
+                    f.write(content)
+                self.assertEqual(ui.getHistory(), [])
+        finally:
+            paths.SQLMAP_OUTPUT_PATH = saved
+
     def test_history(self):
         saved = paths.SQLMAP_OUTPUT_PATH
         try:
             paths.SQLMAP_OUTPUT_PATH = os.path.join(self.engine.directory, "out[put]")
-            for i, (name, content) in enumerate((("a", "http://a/?id=1 (GET)  # sqlmap.py -u x\n\nfoo"), ("b", "http://b/ (POST)  # sqlmap.py\n\nid=1\n\nx"), ("c", "c.txt"), ("d", "http://d/ (POST)"))):
+            for i, (name, content) in enumerate((("a", "http://a/?id=1 (GET)  # sqlmap.py -u x\n\nfoo"), ("b", "http://b/ (POST)  # sqlmap.py\n\nid=1\n\nx"), ("c", "c.txt"), ("d", "http://d/ (PUT)"))):
                 directory = os.path.join(paths.SQLMAP_OUTPUT_PATH, name, "dump", "db")
                 os.makedirs(directory)
                 open(os.path.join(directory, "t.csv"), "w").close()
@@ -782,9 +985,12 @@ class TestJobs(unittest.TestCase):
                 with open(filename, "wb") as f:     # Note: no newline translation (i.e. as written by sqlmap)
                     f.write(content.encode("utf-8"))
                 os.utime(filename, (1000 + i, 1000 + i))
+            for name, content in (("a", ""), ("b", "sqlmap identified the following injection point(s) with a total of 5 HTTP(s) requests:\n---\nback-end DBMS: MySQL >= 5.6 (x)\n")):
+                with open(os.path.join(paths.SQLMAP_OUTPUT_PATH, name, "log"), "w") as f:
+                    f.write(content)
             os.mkdir(os.path.join(paths.SQLMAP_OUTPUT_PATH, "e"))
             os.mkdir(os.path.join(paths.SQLMAP_OUTPUT_PATH, "e", "target.txt"))     # Note: something that can't be read
-            expected = [{"url": "http://d/", "data": None, "time": 1003, "dumps": 1}, {"url": "http://b/", "data": "id=1\n\nx", "time": 1001, "dumps": 1}, {"url": "http://a/?id=1", "data": None, "time": 1000, "dumps": 1}]
+            expected = [{"url": "http://d/", "data": None, "method": "PUT", "vulnerable": False, "dbms": None, "time": 1003, "dumps": 1}, {"url": "http://b/", "data": "id=1\n\nx", "method": "POST", "vulnerable": True, "dbms": "MySQL", "time": 1001, "dumps": 1}, {"url": "http://a/?id=1", "data": None, "method": "GET", "vulnerable": False, "dbms": None, "time": 1000, "dumps": 1}]
             if hasattr(ui.glob, "escape"):      # Note: missing in Python 2
                 self.assertEqual(ui.getHistory(), expected)
                 self.assertEqual(ui.getHistory(1), expected[:1])

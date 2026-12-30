@@ -16,6 +16,7 @@ import webbrowser
 from lib.core.common import getSafeExString
 from lib.core.common import openFile
 from lib.core.common import safeCompareStrings
+from lib.core.convert import encodeBase64
 from lib.core.convert import encodeHex
 from lib.core.convert import getBytes
 from lib.core.convert import getUnicode
@@ -30,6 +31,7 @@ from lib.utils.ui import ADVISORY
 from lib.utils.ui import createReport
 from lib.utils.ui import Engine
 from lib.utils.ui import getHistory
+from lib.utils.ui import getTampers
 from lib.utils.ui import UIException
 from thirdparty import six
 from thirdparty.bottle.bottle import Bottle
@@ -157,7 +159,7 @@ def createApp(engine, tokens):
 
     @_api("/api/init")
     def init(body):
-        return {"version": VERSION_STRING.split('/')[-1], "groups": engine.groups, "history": getHistory(), "advisory": ADVISORY}
+        return {"version": VERSION_STRING.split('/')[-1], "groups": engine.groups, "tampers": getTampers(), "history": getHistory(), "advisory": ADVISORY}
 
     @_api("/api/parse")
     def parse(body):
@@ -179,8 +181,22 @@ def createApp(engine, tokens):
 
         retVal = {"workspaces": []}
 
+        if body.get("history"):
+            retVal["history"] = getHistory()
+
         for workspace in list(engine.workspaces):
-            retVal["workspaces"].append({"id": workspace.id, "title": workspace.title, "busy": any(_.ended is None and not (_.stopped and _.started is None) for _ in workspace.jobs), "vulnerable": any(_["injections"] for _ in workspace.model()["targets"])})
+            model = workspace.model()
+            retVal["workspaces"].append({
+                "id": workspace.id,
+                "title": workspace.title,
+                "path": workspace.path,
+                "url": workspace.options.get("url"),
+                "busy": any(_.ended is None and not (_.stopped and _.started is None) for _ in workspace.jobs),
+                "queued": workspace.jobs[0].status == "queued",
+                "vulnerable": any(_["injections"] for _ in model["targets"]),
+                "state": model["outcome"]["state"],
+                "retrieved": any(_["loaded"] for tables in model["tables"].values() for _ in tables.values()),
+            })
 
             if workspace.id == body.get("id"):
                 jobs = [_ for _ in workspace.jobs if _.jobid == body.get("job")] or workspace.jobs[-1:]
@@ -204,7 +220,11 @@ def createApp(engine, tokens):
     @_api("/api/<id_>/rows")
     def rows(body, id_):
         limit = body.get("limit", 200)
-        return {"result": engine.get(id_).rows(body.get("db"), body.get("table"), int(body.get("offset") or 0), limit)}
+        return {"result": engine.get(id_).rows(body.get("db"), body.get("table"), int(body.get("offset") or 0), limit, body.get("sort"), body.get("reverse"), body.get("text"))}
+
+    @_api("/api/<id_>/file")
+    def file_(body, id_):
+        return {"content": encodeBase64(engine.get(id_).file(body.get("job")), binary=False)}
 
     @_api("/api/<id_>/report")
     def report(body, id_):

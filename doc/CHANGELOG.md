@@ -36,7 +36,7 @@
 
 * Added the option `--openapi`. It makes the list of targets from an OpenAPI or Swagger document. The options `--openapi-base` and `--openapi-tags` limit that list.
 * Added the switch `--mine-params`. It finds hidden GET parameters.
-* Added the switch `--proof`. It proves the exploitation of each injection point that it finds. It also writes the proof to the file `proof.md`, in Markdown.
+* Added the switch `--proof`. It proves the exploitation of each injection point that it finds. It also writes the proof to the file `proof.md`, in Markdown. It quotes the requests, and the part of the response with the answer of the database.
 * Added the option `--report-json`. It writes the results of the run to a JSON file.
 * Added the switch `--procs`. It retrieves the stored procedures and their source code.
 * Added the switch `--links`. It enumerates the database links (Microsoft SQL Server linked servers and Oracle database links).
@@ -216,6 +216,9 @@
 * Corrected the check for false positives. sqlmap skipped it when a blind technique was found together with a generic UNION query.
 * Corrected the switch `--forms` for pages with a relative `<base href>` (e.g. `/app/`). sqlmap did not find any form on them.
 * Corrected a crash of the options `--os-shell` and `--os-cmd` on MySQL. It happened when sqlmap uploaded the file stager with a UNION query after a blind query.
+* Corrected the option `--report-json` and the REST API for runs with more results of the same kind. Only the last dumped table (or SQL query) was kept.
+* Corrected the reported request body (`--report-json` and the REST API) when it is JSON, XML, or similar. It was left out.
+* Corrected the log file of a target scanned through the REST API or `--gui`. It holds the same readable text as after a normal run, instead of raw Python data.
 * Corrected the start of the REST API server on macOS. It could take more than 30 seconds.
 
 ## Changed behavior

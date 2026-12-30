@@ -67,6 +67,7 @@ from lib.core.exception import SqlmapSkipTargetException
 from lib.core.exception import SqlmapSystemException
 from lib.core.exception import SqlmapUserQuitException
 from lib.core.exception import SqlmapValueException
+from lib.core.settings import ASTERISK_MARKER
 from lib.core.settings import ASP_NET_CONTROL_REGEX
 from lib.core.settings import CSRF_TOKEN_PARAMETER_INFIXES
 from lib.core.settings import DEFAULT_GET_POST_DELIMITER
@@ -226,7 +227,12 @@ def _autoWafBypass(place, parameter, value):
     return retVal
 
 def _targetInfo():
-    return {"url": conf.url, "query": conf.parameters.get(PLACE.GET), "data": conf.parameters.get(PLACE.POST)}
+    data = conf.parameters.get(PLACE.POST)
+
+    if data is None and conf.data:                                          # Note: JSON, XML, etc. (having automatically added marks)
+        data = conf.data.replace(kb.customInjectionMark, "").replace(ASTERISK_MARKER, '*')
+
+    return {"url": conf.url, "query": conf.parameters.get(PLACE.GET), "data": data}
 
 def _showInjections():
     if conf.wizard and kb.wizardMode:
@@ -238,16 +244,18 @@ def _showInjections():
     else:
         header = "sqlmap resumed the following injection point(s) from stored session"
 
+    data = "".join(set(_formatInjection(_) for _ in kb.injections)).rstrip("\n")
+
     if conf.api:
-        conf.dumper.string("", _targetInfo(), content_type=CONTENT_TYPE.TARGET)
-        conf.dumper.string("", kb.injections, content_type=CONTENT_TYPE.TECHNIQUES)
+        conf.dumper._sendData(_targetInfo(), CONTENT_TYPE.TARGET)
+        conf.dumper._sendData(kb.injections, CONTENT_TYPE.TECHNIQUES)
+        conf.dumper._writeLog("%s:\n---\n%s\n---\n" % (header, data))
     else:
         # --report-json: capture the same TECHNIQUES structure the API emits, without printing it (the
         # human-readable injection points are rendered just below); TARGET is reported per target in start()
         if conf.reportJson:
             conf.dumper._reportData(kb.injections, CONTENT_TYPE.TECHNIQUES)
 
-        data = "".join(set(_formatInjection(_) for _ in kb.injections)).rstrip("\n")
         conf.dumper.string(header, data)
 
     # when results were resumed (no test requests this run), nudge if the session file is stale -
