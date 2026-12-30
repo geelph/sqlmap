@@ -1,0 +1,1020 @@
+#!/usr/bin/env python
+
+"""
+Copyright (c) 2006-2026 sqlmap developers (https://sqlmap.org)
+See the file 'LICENSE' for copying permission
+
+Common core of the user interfaces (lib/utils/ui.py), along with the web server used by the --gui
+(lib/utils/gui.py). Parser-introspection helpers are exercised with BOTH backends (argparse natively,
+optparse via a lightweight stand-in).
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _testutils import bootstrap
+bootstrap()
+
+from lib.core.common import getSafeExString
+from lib.core.data import paths
+from lib.core.settings import CONSOLE_LOG_LEVEL
+from lib.utils import api
+from lib.utils import gui
+from lib.utils import tui
+from lib.utils import ui
+from thirdparty.six.moves import http_client as _http_client
+
+
+class TestTerminalResize(unittest.TestCase):
+    @unittest.skipIf(tui.curses is None or not hasattr(signal, "SIGWINCH"), "missing 'curses' or SIGWINCH")
+    def test_ncurses_follows_the_terminal(self):
+        # Note: ncurses ignores resizing in case of another signal handler and/or size in the environment (both are left by module readline)
+        state = []
+        wrapper, engine, stdout = tui.curses.wrapper, tui.Engine, sys.stdout
+        handler = signal.signal(signal.SIGWINCH, lambda *_: None)
+        os.putenv("LINES", "7")
+        os.putenv("COLUMNS", "7")
+
+        try:
+            tui.Engine = lambda parser: type("Engine", (), {"close": lambda self: None})()
+            tui.curses.wrapper = lambda _: state.extend((signal.getsignal(signal.SIGWINCH), subprocess.check_output(["sh", "-c", "env"])))
+            sys.stdout = open(os.devnull, "w")
+            tui.runTui(None)
+        finally:
+            sys.stdout.close()
+            tui.curses.wrapper, tui.Engine, sys.stdout = wrapper, engine, stdout
+            signal.signal(signal.SIGWINCH, handler)
+            os.unsetenv("LINES")
+            os.unsetenv("COLUMNS")
+
+        self.assertEqual(state[0], signal.SIG_DFL)
+        self.assertNotIn(b"LINES=7", state[1])
+        self.assertNotIn(b"COLUMNS=7", state[1])
+
+
+class _OptparseLikeOption(object):
+    """Minimal optparse.Option stand-in (drives the non-argparse branches)."""
+    def __init__(self, short, long_, dest, help_, type_=None, takes=True):
+        self._short_opts = [short] if short else []
+        self._long_opts = [long_] if long_ else []
+        self.dest = dest
+        self.help = help_
+        self.type = type_
+        self._takes = takes
+
+    def takes_value(self):
+        return self._takes
+
+
+class _OptparseLikeGroup(object):
+    def __init__(self, title, description, options):
+        self.title = title
+        self.description = description
+        self.option_list = options
+
+    def get_description(self):
+        return self.description
+
+
+def _build_argparse():
+    p = argparse.ArgumentParser()
+    g = p.add_argument_group("Target", "options for the target")
+    g.add_argument("-u", "--url", dest="url", help="target url")
+    g.add_argument("--level", dest="level", type=int, help="level", choices=[1, 2, 3])
+    g.add_argument("--flag", dest="flag", action="store_true", help="a boolean")
+    return p, g
+
+
+class TestArgparseBackend(unittest.TestCase):
+    def setUp(self):
+        self.parser, self.group = _build_argparse()
+
+    def test_parser_groups_found(self):
+        groups = ui._parserGroups(self.parser)
+        titles = [ui._groupTitle(g) for g in groups]
+        self.assertIn("Target", titles)
+
+    def test_group_options_and_metadata(self):
+        opts = ui._groupOptions(self.group)
+        self.assertTrue(opts)
+        self.assertEqual(ui._groupDescription(self.group), "options for the target")
+
+    def test_opt_accessors(self):
+        opts = ui._groupOptions(self.group)
+        by_dest = dict((ui._optDest(o), o) for o in opts)
+        url = by_dest["url"]
+        self.assertIn("--url", ui._optStrings(url))
+        self.assertEqual(ui._optHelp(url), "target url")
+        self.assertTrue(ui._optTakesValue(url))
+        self.assertEqual(ui._optValueType(url), "string")
+        self.assertIn("--url", ui._optionLabel(url))
+
+    def test_int_type_and_choices(self):
+        opts = ui._groupOptions(self.group)
+        by_dest = dict((ui._optDest(o), o) for o in opts)
+        level = by_dest["level"]
+        self.assertEqual(ui._optValueType(level), "int")
+        self.assertEqual(ui._optChoices(level), [1, 2, 3])
+
+    def test_store_true_takes_no_value(self):
+        opts = ui._groupOptions(self.group)
+        by_dest = dict((ui._optDest(o), o) for o in opts)
+        self.assertFalse(ui._optTakesValue(by_dest["flag"]))
+
+
+class TestOptparseBackend(unittest.TestCase):
+    def setUp(self):
+        self.opt = _OptparseLikeOption("-u", "--url", "url", "target url", type_="string")
+        self.intopt = _OptparseLikeOption(None, "--level", "level", "level", type_="int")
+        self.boolopt = _OptparseLikeOption(None, "--flag", "flag", "flag", takes=False)
+        self.group = _OptparseLikeGroup("Target", "target opts", [self.opt, self.intopt, self.boolopt])
+
+    def test_opt_strings_from_short_long(self):
+        self.assertEqual(ui._optStrings(self.opt), ["-u", "--url"])
+
+    def test_value_type_and_takes(self):
+        self.assertEqual(ui._optValueType(self.intopt), "int")
+        self.assertTrue(ui._optTakesValue(self.opt))
+        self.assertFalse(ui._optTakesValue(self.boolopt))
+
+    def test_group_description_via_method(self):
+        self.assertEqual(ui._groupDescription(self.group), "target opts")
+        self.assertEqual(ui._groupOptions(self.group), [self.opt, self.intopt, self.boolopt])
+
+
+class TestParseTarget(unittest.TestCase):
+    def test_request(self):
+        result = ui.parseTarget("POST /login HTTP/1.1\r\nHost: www.target.com:8080\r\nCookie: sid=1\r\nContent-Length: 7\r\nX-Foo: bar\r\n\r\nu=1&p=2")
+        self.assertEqual(result["kind"], "request")
+        self.assertEqual(result["options"], {"url": "http://www.target.com:8080/login", "data": "u=1&p=2", "cookie": "sid=1", "headers": "X-Foo: bar"})
+        self.assertEqual([_["name"] for _ in result["parameters"]], ["u", "p"])
+
+    def test_request_https(self):
+        self.assertEqual(ui.parseTarget("GET /?id=1 HTTP/2\nHost: www.target.com\n\n")["url"], "https://www.target.com/?id=1")
+
+    def test_multiline_body_is_left_intact(self):
+        result = ui.parseTarget("POST / HTTP/1.1\nHost: www.target.com\nContent-Type: multipart/form-data; boundary=X\n\n--X\nContent-Disposition: form-data; name=\"a\"\n\n1\n--X--")
+        filename = result["options"]["requestFile"]
+        try:
+            with open(filename) as f:
+                self.assertIn("\n\n1\n--X--", f.read())
+        finally:
+            os.remove(filename)
+
+    def test_request_method(self):
+        self.assertEqual(ui.parseTarget("PUT / HTTP/1.1\nHost: t\n\na=1")["options"], {"url": "http://t/", "method": "PUT", "data": "a=1"})
+        result = ui.parseTarget("POST / HTTP/2\nHost: t\n\na=1\nb=2")
+        os.remove(result["options"].pop("requestFile"))
+        self.assertEqual((result["options"], result["url"], result["method"]), ({"forceSSL": True}, "https://t/", "POST"))
+
+    def test_curl(self):
+        result = ui.parseTarget("curl 'https://www.target.com/api' \\\n  -XPUT -H 'Cookie: a=1' -b 'b=2' --data-raw $'{\"a\":\"it\\'s \\u0021\"}' --compressed -o /dev/null")
+        self.assertEqual(result["options"], {"url": "https://www.target.com/api", "method": "PUT", "cookie": "a=1; b=2", "data": '{"a":"it\'s !"}'})
+
+    def test_curl_options(self):
+        base = {"url": "http://t/?id=1"}
+        for text, expected in (
+            ("-H 'user-agent: UA' -H 'REFERER: http://r/' -H 'Host: T' -H 'Accept-Encoding: gzip'", {"agent": "UA", "referer": "http://r/"}),
+            ("-A UA -e http://r/ -H 'Host: other' -H 'X: a:b' -H 'Y: c' -H broken", {"agent": "UA", "referer": "http://r/", "host": "other", "headers": "X: a:b\\nY: c"}),
+            ("-d a=1 -d b=2", {"data": "a=1&b=2"}),
+            ("-d a=1 -X POST", {"data": "a=1"}),
+            ("-d a=1 -X GET", {"data": "a=1", "method": "GET"}),
+            ("-X GET", {}),
+            ("--data-raw @a", {"data": "@a"}),
+            ("--data-urlencode 'a=b c&d'", {"data": "a=b%20c%26d"}),
+            ("--json '{}'", {"data": "{}", "headers": "Content-Type: application/json"}),
+            ("--data-raw $'\\x41\\u0042\\n\\\\C'", {"data": "AB\n\\C"}),
+            ("--data=a=1", {"data": "a=1"}),
+            ("--data-raw=a=1", {"data": "a=1"}),
+            ("--data-urlencode=a=b", {"data": "a=b"}),
+            ("--json={}", {"data": "{}", "headers": "Content-Type: application/json"}),
+            ("--cookie=a=1", {"cookie": "a=1"}),
+            ("--user-agent=UA", {"agent": "UA"}),
+            ("--referer=http://r/", {"referer": "http://r/"}),
+            ("--user=a:b", {"headers": "Authorization: Basic YTpi"}),
+            ("--proxy=socks5://p:1", {"proxy": "socks5://p:1"}),
+            ("--request=POST", {"method": "POST"}),
+            ("--no-such-option=foo", {}),
+            ("-I", {"method": "HEAD"}),
+            ("-u a:b --proxy socks5://p:1", {"headers": "Authorization: Basic YTpi", "proxy": "socks5://p:1"}),
+        ):
+            self.assertEqual(ui.parseTarget("curl 'http://t/?id=1' %s" % text)["options"], dict(base, **expected), text)
+        self.assertEqual(ui.parseTarget("$ curl t -G -d a=1 -d b=2")["options"], {"url": "http://t?a=1&b=2"})
+        self.assertEqual(ui.parseTarget("curl --url http://t/?id=1 --get -d a=1")["options"], {"url": "http://t/?id=1&a=1"})
+        self.assertEqual(ui.parseTarget("curl --url=http://t/?id=1 --get --data=a=1")["options"], {"url": "http://t/?id=1&a=1"})
+        for text in ("curl http://t/ -X", "curl http://t/ http://u/", "curl -s", "curl http://t/ -F a=1", "curl http://t/ -d @a"):
+            self.assertRaises(ui.UIException, ui.parseTarget, text)
+
+    def test_curl_values_are_never_a_target(self):
+        for text in ("-sX PUT", "-skXPUT", "-X PUT --key k.pem -E c.pem", "-X PUT --noproxy '*' --retry-delay 5"):
+            for text in ("curl http://t/?id=1 %s" % text, "curl %s http://t/?id=1" % text):
+                self.assertEqual(ui.parseTarget(text)["options"], {"url": "http://t/?id=1", "method": "PUT"})
+        self.assertEqual(ui.parseTarget("curl -sSL http://t/ -x p:1 -U a:b")["options"], {"url": "http://t/", "proxy": "http://p:1", "proxyCred": "a:b"})
+        self.assertRaises(ui.UIException, ui.parseTarget, "curl http://t/?id=1 --no-such-option foo")
+        self.assertRaises(ui.UIException, ui.parseTarget, "curl http://t/?id=1 -T foo")
+
+    def test_curl_windows(self):
+        self.assertEqual(ui.parseTarget('curl ^"http://www.target.com/^" ^\n --data-raw ^"a=1^&b=2^"')["options"], {"url": "http://www.target.com/", "data": "a=1&b=2"})
+
+    def test_curl_does_not_read_files(self):
+        self.assertRaises(ui.UIException, ui.parseTarget, "curl http://www.target.com/ -d @/etc/passwd")
+
+    def test_command(self):
+        result = ui.parseTarget('python sqlmap.py -u "http://www.target.com/?id=1" --level=3 --dbs --os-shell -H "X-Foo: bar" --batch')
+        self.assertEqual(result["options"], {"url": "http://www.target.com/?id=1", "level": 3, "getDbs": True, "headers": "X-Foo: bar"})
+        self.assertEqual(result["ignored"], ["osShell"])
+
+    def test_quoting(self):
+        # Note: command is to be copied into a shell, hence values must not be able to end the argument
+        saved = ui.IS_WIN
+        try:
+            ui.IS_WIN = False
+            for value in (u"http://t/?id=1&b=2", u"$(id)", u"`id`", u"a'b", u"';id;'", u"a b\nc", u"!x", u"*", u"~", u"\\", u'"', u"#a", u"\u017d", u""):
+                quoted = ui.quoteArgument(value)
+                self.assertEqual((quoted[0], quoted[-1]), ("'", "'"))
+                self.assertEqual(ui._split(quoted), [value])
+            self.assertEqual(ui.quoteArgument("http://t/a,b=%20+c@d:1"), "http://t/a,b=%20+c@d:1")
+            groups = [{"options": [{"dest": "url", "flag": "-u", "type": "string", "default": None}, {"dest": "tor", "flag": "--tor", "type": "bool", "default": None}]}]
+            self.assertEqual(ui.buildCommand(groups, {"tor": True, "url": "http://t/?a&b"}), "./sqlmap.py -u 'http://t/?a&b' --tor --batch")
+        finally:
+            ui.IS_WIN = saved
+
+    def test_quoting_on_windows(self):
+        saved = ui.IS_WIN
+        try:
+            ui.IS_WIN = True
+            for value, expected in (
+                (u"http://www.target.com/?id=1", u"http://www.target.com/?id=1"),
+                (u"http://www.target.com/?id=1&cat=2", u'"http://www.target.com/?id=1&cat=2"'),    # Note: otherwise everything after '&' would be a new command
+                (u"a b", u'"a b"'),
+                (u"a&b\\", u'"a&b\\\\"'),
+                (u'"&calc&"', u'^"\\^"^&calc^&\\^"^"'),
+            ):
+                self.assertEqual(ui.quoteArgument(value), expected)
+        finally:
+            ui.IS_WIN = saved
+
+    def test_non_ascii(self):
+        url = u"http://www.target.com/?id=\u017d"
+        for text in (u"curl '%s'", u"sqlmap.py -u '%s'"):
+            self.assertEqual(ui.parseTarget(text % url)["options"], {"url": url})
+
+    def test_verbosity(self):
+        parser = argparse.ArgumentParser()
+        parser.add_argument("-v", dest="verbose", type=int)
+        parser.add_argument_group("Target").add_argument("-u", "--url", dest="url")
+        parser.add_argument_group("General").add_argument("--flush-session", dest="flushSession", action="store_true")
+        options = ui.parseTarget("sqlmap -u http://t/ -v 3")["options"]
+        self.assertIn(" -v 3", ui.buildCommand(ui.getOptionGroups(parser), options))
+
+    def test_explicit_zero(self):
+        self.assertEqual(ui.parseTarget("sqlmap -u 'http://www.target.com/?id=1' --retries 0 -v 0")["options"], {"url": "http://www.target.com/?id=1", "retries": 0, "verbose": 0})
+
+    def test_config_defaults(self):
+        # Note: '--save' stores all options (i.e. including those not being a part of the user interface)
+        self.assertEqual(ui.parseTarget("[Target]\nurl = http://t/\n[Request]\nthreads = 0\n[Optimization]\nthreads = 1\n[Injection]\nskipStatic = False\n[General]\nverbose = 1\n[Hidden]\njitter = 0\n[Detection]\nlevel = 3")["options"], {"url": "http://t/", "level": "3"})
+
+    def test_url_is_never_a_command(self):
+        # Note: URLs can originate from the target (e.g. crawled ones)
+        for text in ("http://t/sqlmap --eval=print(1)", "http://t/?id=1 python sqlmap.py --eval=print(1)"):
+            self.assertEqual(ui.parseTarget(text)["options"], {"url": text})
+        self.assertRaises(ui.UIException, ui.parseTarget, "http://t/\n[Target]\nurl = http://t/\n[Request]\nevalCode = 1")
+
+    def test_local_code(self):
+        self.assertEqual(ui.parseTarget("sqlmap.py -u http://t/?id=1 --eval=id=2 --tamper=/tmp/foo.py")["local"], ["--eval", "--tamper"])
+        self.assertEqual(ui.parseTarget("sqlmap.py -u http://t/?id=1 --tamper=between")["local"], [])
+
+    def test_kind(self):
+        for text, kind, url in (
+            (" HTTP://t/?id=1 ", "url", "HTTP://t/?id=1"),
+            ("localhost:8080/?id=1", "url", "http://localhost:8080/?id=1"),
+            ("www.target.com", "url", "http://www.target.com"),
+            ("MySQL://u:p@h:3306/db", "direct", None),
+            ("[Target]\nurl = http://t/", "config", "http://t/"),
+            ("$ sqlmap -u http://t/", "command", "http://t/"),
+            ("python3 -B /opt/sqlmap/sqlmap.py -u http://t/", "command", "http://t/"),
+            ("python -u sqlmap.py -u http://t/", "command", "http://t/"),
+            ("--url=http://t/", "command", "http://t/"),
+            ("GET http://t/?id=1 HTTP/1.1\nHost: t", "request", "http://t/?id=1"),
+            ("GET / HTTP/1.1\nHost: t\nOrigin: https://t", "request", "https://t/"),
+            ("GET / HTTP/1.1\nHost: t\nOrigin: https://tt", "request", "http://t/"),
+        ):
+            result = ui.parseTarget(text)
+            self.assertEqual((result["kind"], result["url"], result["count"]), (kind, url, 1), text)
+        for text in ("target", "foo://bar", "www.target.com foo", "a.com\nb.com", "http://t/\nfoo"):
+            self.assertRaises(ui.UIException, ui.parseTarget, text)
+
+        result = ui.parseTarget("http://t/?id=1\n\n https://t/?id=2 \n")
+        filename = result["options"]["bulkFile"]
+        try:
+            self.assertEqual((result["kind"], result["count"], result["url"]), ("list", 2, None))
+            with open(filename) as f:
+                self.assertEqual(f.read(), "http://t/?id=1\nhttps://t/?id=2")
+        finally:
+            os.remove(filename)
+
+    def test_parameters(self):
+        self.assertEqual(ui.getParameters("http://t/?a=1&b&a=2&c=", "a=1&a=2&d=x=y"), [("GET", "a"), ("GET", "c"), ("POST", "a"), ("POST", "d")])
+        for data in ('{"a=b": 1}', "<a b=\"c\"/>", "a=1\nb=2"):
+            self.assertEqual(ui.getParameters("http://t/", data), [])
+        self.assertEqual(ui.getParameters("http://t/?a={1}&b=2"), [("GET", "a"), ("GET", "b")])
+
+    def test_normalize_options(self):
+        groups = [{"options": [{"dest": name, "flag": "--%s" % name, "type": type_, "default": default} for name, type_, default in (("i", "int", 1), ("f", "float", None), ("b", "bool", None), ("s", "string", "x"))]}]
+        for options, expected in (
+            ({"i": "7", "f": "0.5", "b": 1, "s": 5}, {"i": 7, "f": 0.5, "b": True, "s": "5"}),
+            ({"i": "1", "f": "", "b": "", "s": "x"}, {}),
+            ({"i": None, "f": 0, "b": False, "s": ""}, {"f": 0}),
+        ):
+            self.assertEqual(ui.normalizeOptions(groups, options), expected)
+        self.assertRaises(ui.UIException, ui.normalizeOptions, groups, {"i": "0.5"})
+        self.assertRaises(ui.UIException, ui.normalizeOptions, groups, {"foo": "1"})
+
+    def test_extra_options(self):
+        # Note: e.g. body of a previously scanned target
+        result = ui.parseTarget("http://t/", None, {"data": "id=1", "cookie": "a=b"})
+        self.assertEqual((result["method"], result["parameters"], result["options"]), ("POST", [{"place": "POST", "name": "id"}], {"url": "http://t/"}))
+
+    def test_invalid(self):
+        for text in ("", "foobar", "GET / HTTP/1.1\nFoo: bar", "[Target]\nurl", "sqlmap --help", "sqlmap -u", "sqlmap --no-such-option", "curl 'http://www.target.com"):
+            self.assertRaises(ui.UIException, ui.parseTarget, text)
+
+    def test_invalid_url(self):
+        # Note: anything other than UIException ends the --tui, while such workspace makes the state of --gui unavailable
+        for text in ("http://[", "http://[::1", "curl 'http://[' -H 'Host: a'", "sqlmap -u 'http://['", "GET / HTTP/1.1\nHost: [\n", "GET http://[/ HTTP/1.1\nHost: a\n"):
+            self.assertRaises(ui.UIException, ui.parseTarget, text)
+        self.assertEqual(ui.parseTarget("http://[::1]:8080/?id=1")["options"], {"url": "http://[::1]:8080/?id=1"})
+
+        engine = ui.Engine.__new__(ui.Engine)
+        engine.groups, engine.workspaces = [{"options": [{"dest": "url", "flag": "--url", "type": "string", "default": None}]}], []
+        self.assertRaises(ui.UIException, engine.scan, {"url": "http://["})
+        self.assertEqual(engine.workspaces, [])
+
+    def test_message(self):
+        # Note: presented to the user as is (i.e. without the name of the class)
+        self.assertEqual(getSafeExString(ui.UIException("foobar")), "foobar")
+
+
+class _Job(object):
+    status, ended = "done", 1
+
+    def __init__(self, kind, data, log=None, **values):
+        self.jobid, self.label, self.kind, self.values = kind, kind, kind, values
+        self._data = [{"type_name": name, "status": 1, "value": value} for name, value in data]
+        self._log = [{"level": level, "message": message} for level, message in log or []]
+
+    def data(self):
+        return self._data
+
+    def log(self, last=0, limit=0):
+        return self._log
+
+
+class TestModel(unittest.TestCase):
+    def _page(self, first, last, names, **values):
+        return _Job("rows", [("DUMP_TABLE", {"db": "shop", "table": "users", "columns": {"name": names, "id": [str(_) for _ in range(first, first + len(names))]}})], limitStart=first, limitStop=last, **values)
+
+    def test_merge(self):
+        model, rows = ui.buildModel([
+            _Job("scan", [("TARGET", {"url": "http://t/", "query": "id=1", "data": None}), ("TECHNIQUES", [{"parameter": "id", "data": [{"payload": "SLEEP([SLEEPTIME])"}]}]), ("IS_DBA", False), ("DBS", ["shop"])], [("INFO", "the back-end DBMS is MySQL")]),
+            _Job("columns", [("COLUMNS", {"shop": {"users": {"id": "int", "name": "text"}}}), ("COUNT", {"shop": {"5": ["users"]}})]),
+            self._page(1, 2, ["a", None]),
+            self._page(3, 4, ["c"]),
+        ])
+        self.assertEqual(model["targets"][0]["url"], "http://t/?id=1")
+        self.assertEqual(model["targets"][0]["injections"][0]["data"][0]["payload"], "SLEEP(5)")
+        self.assertEqual(model["info"], {"DBMS": "MySQL", "IS_DBA": False})
+        self.assertEqual(model["tables"]["shop"]["users"]["count"], 5)
+        self.assertEqual(rows[("shop", "users")]["rows"], [["1", "a"], ["2", None], ["3", "c"]])
+        self.assertIsNone(model["tables"]["shop"]["users"]["next"])         # Note: last page was not a full one
+
+    def test_single_database_dbms(self):
+        model, _ = ui.buildModel([_Job("tables", [("TABLES", {"SQLite_masterdb": ["users"]})])])
+        self.assertEqual(list(model["tables"]), [""])
+
+    def test_different_condition_replaces_rows(self):
+        model, rows = ui.buildModel([self._page(1, 2, ["a", "b"]), self._page(3, 4, ["c", "d"], dumpWhere="id>7")])
+        self.assertEqual(len(rows[("shop", "users")]["rows"]), 2)
+        self.assertEqual(model["tables"]["shop"]["users"]["next"], 5)
+
+    def test_details(self):
+        """Everything that --gui, --tui and the report show is taken from here"""
+
+        injections = lambda name: ("TECHNIQUES", [{"place": "GET", "parameter": name, "data": [None, {"payload": None}, {"payload": "SLEEP([SLEEPTIME])"}]}, {"place": "GET", "parameter": "z"}])
+        failed = _Job("tables", [("TABLES", {"shop": None})], [("CRITICAL", "a"), ("ERROR", "b"), ("CRITICAL", "it is protected by some kind of WAF/IPS")])
+        stopped = _Job("tables", [], [("CRITICAL", "stopped")])
+        stopped.status = "stopped"
+        partial = _Job("overview", [("CURRENT_USER", "ro")])
+        partial._data[0]["status"] = 0
+        sql, unfinished = _Job("sql", [("SQL_QUERY", ["1"])]), _Job("os", [])
+
+        jobs = [
+            _Job("scan", [injections("id")], [("INFO", "x"), (CONSOLE_LOG_LEVEL, "web server operating system: Linux\nweb application technology: PHP \nback-end DBMS: MySQL >= 5")], url="http://t/?id=1", timeSec=2),
+            _Job("overview", [("BANNER", "8.0"), ("CURRENT_USER", ""), ("CURRENT_DB", None), ("IS_DBA", True), ("DBS", ["b", "", "A"])]),
+            _Job("databases", [("DBS", ["c", "A"])]),
+            _Job("tables", [("TABLES", {"shop": ["users", ["orders", 3]], "empty": None}), ("COMMON_TABLES", {"guess": ["t"]})]),
+            _Job("columns", [("SCHEMA", {"schema": {"t": {"a": "int"}, "u": None}, "none": None}), ("COMMON_COLUMNS", {"shop": {"users": {"x": "numeric"}}}), ("COLUMNS", {"shop": {"orders": {"id": None}}})]),
+            _Job("count", [("COUNT", {"shop": {"5": ["users"], "?": ["orders"]}})]),
+            _Job("users", [("USERS", ["root"]), ("PASSWORDS", {})]),
+            _Job("columns", [("COLUMNS", ["unexpected"]), ("TABLES", None), ("DBS", "unexpected"), ("COUNT", None), ("SCHEMA", None), ("DUMP_TABLE", None)]),
+            failed, stopped, partial, sql, unfinished]
+        jobs[0].values["data"] = "a=1"
+        model, rows = ui.buildModel(jobs)
+
+        self.assertEqual([(_["url"], _["data"], len(_["injections"])) for _ in model["targets"]], [("http://t/?id=1", "a=1", 2)])
+        self.assertEqual(model["targets"][0]["injections"][0]["data"][2]["payload"], "SLEEP(2)")
+        self.assertEqual(model["info"], {"BANNER": "8.0", "IS_DBA": True, "DBMS": "MySQL >= 5", "OS": "Linux", "TECHNOLOGY": "PHP", "WAF": True})
+        self.assertEqual(model["dbs"], ["A", "b", "c"])
+        self.assertEqual(sorted(model["listed"]), ["empty", "guess", "none", "schema", "shop"])
+        table = lambda count=None, **columns: {"count": count, "columns": columns, "loaded": 0}
+        self.assertEqual(model["tables"], {"shop": {"users": table(5, x="numeric"), "orders": table(id=None)}, "empty": {}, "guess": {"t": table()}, "schema": {"t": table(a="int")}})
+        self.assertEqual(model["lists"]["USERS"], ["root"])
+        self.assertNotIn("PASSWORDS", model["lists"])
+        self.assertEqual(model["warnings"], [{"id": "tables", "label": "tables", "message": "b"}])
+        self.assertEqual([(_["kind"], _["input"], _["output"]) for _ in model["history"]], [("sql", "sql", ["1"]), ("os", "os", None)])
+        self.assertEqual((model["found"], model["proof"], rows), (None, None, {}))
+
+        # Note: details of different targets must not be mixed up
+        target = lambda url, data=None: ("TARGET", {"url": url, "query": None, "data": data})
+        model, _ = ui.buildModel([_Job("scan", [target("http://a/"), injections("a"), target("http://b/"), injections("b"), target("http://b/", "x=1"), ("BANNER", "8.0")]), _Job("scan", [target("http://a/")])])
+        self.assertEqual([(_["url"], _["data"], [__["parameter"] for __ in _["injections"]]) for _ in model["targets"]], [("http://a/", None, ["a", "z"]), ("http://b/", None, ["b", "z"]), ("http://b/", "x=1", [])])
+        self.assertEqual((model["info"], model["audit"]), ({}, []))
+        self.assertEqual(ui.buildModel([_Job("scan", [injections("a")], direct="mysql://h")])[0]["targets"][0]["url"], "mysql://h")
+
+    def test_rows(self):
+        def dump(columns, **values):
+            return _Job("rows", [("DUMP_TABLE", {"db": "shop", "table": "users", "columns": columns})], **values)
+
+        # shorter columns are filled up, while 'id' is the first one
+        model, rows = ui.buildModel([_Job("columns", [("COLUMNS", {"shop": {"users": {"b": None}}})]), dump({"a": ["1", "2"], "ID": ["7"], "b": None})])
+        self.assertEqual((rows[("shop", "users")]["columns"], rows[("shop", "users")]["rows"]), (["ID", "b", "a"], [["7", None, "1"], [None, None, "2"]]))
+        info = model["tables"]["shop"]["users"]
+        self.assertEqual((info["loaded"], info["next"], info["selected"], info["where"]), (2, None, None, None))
+
+        # next page
+        first = dump({"a": ["1", "2"], "b": ["x", "y"]}, limitStart=1, limitStop=2, col="a,b")
+        for second, expected in (
+            (dump({"b": ["z"], "a": ["3"]}, limitStart=3, limitStop=4), [["1", "x"], ["2", "y"], ["3", "z"]]),
+            (dump({"b": ["z"], "a": ["3"]}, limitStart=4, limitStop=5), [["3", "z"]]),      # not consecutive
+            (dump({"a": ["3"]}, limitStart=3, limitStop=4), [["3"]]),                       # other columns
+        ):
+            result = ui.buildModel([first, second])[1][("shop", "users")]
+            order = [result["columns"].index(_) for _ in sorted(result["columns"])]
+            self.assertEqual([[row[_] for _ in order] for row in result["rows"]], expected)
+        self.assertEqual(ui.buildModel([first])[0]["tables"]["shop"]["users"]["next"], 3)
+        self.assertEqual(ui.buildModel([first])[0]["tables"]["shop"]["users"]["selected"], ["a", "b"])
+
+    def test_audit(self):
+        log = [("INFO", "testing for SQL injection on GET parameter 'a'"), ("WARNING", "GET parameter 'a' does not seem to be injectable"), ("INFO", "skipping GET parameter 'b'"),
+               ("INFO", "testing for SQL injection on (custom) POST parameter 'JSON c'"), ("INFO", "testing for SQL injection on parameter 'User-Agent'"), ("INFO", "skipping previously processed GET parameter 'a'")]
+        model, _ = ui.buildModel([_Job("scan", [], log, url="http://t/?a=1&b=2&d=3")])
+        self.assertEqual([(_["place"], _["name"], _["status"]) for _ in model["audit"]], [("GET", "a", "clean"), ("GET", "b", "skipped"), ("(custom) POST", "JSON c", "incomplete"), ("User-Agent", "User-Agent", "incomplete"), ("GET", "d", "untested")])
+
+        injections = ("TECHNIQUES", [{"place": "GET", "parameter": "a", "data": []}])
+        model, _ = ui.buildModel([_Job("scan", [injections], log[:1], url="http://t/?a=1")])
+        self.assertEqual(model["audit"], [{"place": "GET", "name": "a", "status": "injectable"}])
+
+    def test_search(self):
+        model, _ = ui.buildModel([_Job("search", [("COLUMNS", {"password": {"shop": ["users", "users"]}})], col="password")])
+        self.assertEqual(model["found"]["items"], [{"db": "shop", "table": "users", "column": "password"}])
+        self.assertEqual(model["tables"]["shop"]["users"]["columns"], {})   # Note: not all of them are known
+        self.assertEqual(model["listed"], [])
+
+    def test_failure_is_not_an_empty_result(self):
+        page = self._page(1, 2, ["a", "b"], db="shop", tbl="users")
+        failed = _Job("rows", [], db="shop", tbl="users", dumpWhere="nam=1")
+        self.assertIn("nam=1", ui.buildModel([page, failed])[0]["tables"]["shop"]["users"]["message"])
+        self.assertIsNone(ui.buildModel([failed, page])[0]["tables"]["shop"]["users"]["message"])
+        self.assertEqual(ui.buildModel([_Job("search", [], [("CRITICAL", "not possible")], col="a")])[0]["found"]["message"], "not possible")
+
+    def test_proof(self):
+        for header, verdict, proven in (("proved exploitation of the following injection point(s)", "**PROVEN** - x", True), ("could NOT prove exploitation of the reported injection point(s)", "**NOT PROVEN** - x", False)):
+            model, _ = ui.buildModel([_Job("proof", [], [(CONSOLE_LOG_LEVEL, "sqlmap %s:\n---\n## Parameter `id` (GET)\n\n%s\n---" % (header, verdict))])])
+            self.assertEqual(model["proof"], {"text": "# sqlmap %s\n\n## Parameter `id` (GET)\n\n%s" % (header, verdict), "proven": proven})
+
+
+class TestWorkspace(unittest.TestCase):
+    def _workspace(self, **options):
+        class _Directory(object):
+            directory = "/tmp"
+        return ui.Workspace(_Directory(), options)
+
+    def test_base_options(self):
+        workspace = self._workspace(url="http://t/?id=1", cookie="a=b", getDbs=True, flushSession=True, proof=True, trafficFile="t.txt", harFile="t.har")
+        self.assertEqual(workspace.baseOptions(), {"url": "http://t/?id=1", "cookie": "a=b"})
+
+    def test_search_does_not_dump(self):
+        workspace = self._workspace(url="http://t/?id=1", answers="foo=Y")
+        workspace.add = lambda kind, label, options: options
+        self.assertEqual(workspace.action("search", value="password")["answers"], "foo=Y,do you want to dump found=N")
+
+    def test_title_and_host(self):
+        handle, filename = tempfile.mkstemp()
+        os.write(handle, b"GET / HTTP/1.1\r\nhost: www.Target.com:8080\r\n\r\n")
+        os.close(handle)
+        try:
+            for options, title, host in (
+                ({"url": "https://T:8080/?id=1"}, "T:8080", "t"),
+                ({"direct": "mysql://root:pa@ss@Host:3306/db"}, "mysql://Host:3306/db", "host"),
+                ({"direct": "sqlite:///tmp/a.db"}, "sqlite:///tmp/a.db", "sqlite:///tmp/a.db"),
+                ({"requestFile": filename}, "HTTP request", "www.target.com"),
+                ({"requestFile": filename + ".missing"}, "HTTP request", None),
+                ({"bulkFile": "/tmp/urls.txt"}, "urls.txt", None),
+                ({"bulkFile": "/tmp/%sfoo" % ui.MKSTEMP_PREFIX.REQUEST}, "list of targets", None),
+                ({"googleDork": "inurl:a/b"}, "inurl:a/b", None),
+                ({"url": "http://t/", "crawlDepth": 2}, "t", None),
+                ({}, "scan", None),
+            ):
+                workspace = self._workspace(**options)
+                self.assertEqual((workspace.title, workspace.host), (title, host), options)
+        finally:
+            os.remove(filename)
+
+    def test_actions(self):
+        workspace = self._workspace(url="http://t/?id=1")
+        workspace.add = lambda kind, label, options: (label, options)
+        for arguments, label, expected in (
+            (("overview",), "Basic information", ui.OVERVIEW_OPTIONS),
+            (("databases",), "Databases", {"getDbs": True}),
+            (("tables", "a"), "Tables of a", {"getTables": True, "db": "a"}),
+            (("tables", "SQLite_masterdb"), "Tables of current database", {"getTables": True}),
+            (("columns", "a", "t"), "Columns of a.t", {"getColumns": True, "db": "a", "tbl": "t"}),
+            (("columns", None, "t"), "Columns of t", {"getColumns": True, "tbl": "t"}),
+            (("count", "a"), "Row count of a", {"getCount": True, "db": "a"}),
+            (("guess", "a"), "Guessing tables of a", {"commonTables": True, "db": "a"}),
+            (("users",), "Users and privileges", {"getUsers": True, "getPrivileges": True, "getRoles": True}),
+            (("passwords",), "Password hashes", {"getPasswordHashes": True}),
+            (("rows", "a", "t"), "Rows 1-50 of a.t", {"dumpTable": True, "db": "a", "tbl": "t", "limitStart": 1, "limitStop": 50}),
+            (("rows", "a", "t", ["x", "y"], "x>1", "51", "10"), "Rows 51-60 of a.t", {"dumpTable": True, "db": "a", "tbl": "t", "limitStart": 51, "limitStop": 60, "col": "x,y", "dumpWhere": "x>1"}),
+            (("rows", "a", "t", None, None, 0, -5), "Rows 1-1 of a.t", {"dumpTable": True, "db": "a", "tbl": "t", "limitStart": 1, "limitStop": 1}),
+            (("rows", "a", "t", None, None, 1, 0), "Rows of a.t", {"dumpTable": True, "db": "a", "tbl": "t"}),
+            (("search", None, None, None, None, 1, 0, "pass"), "Search for 'pass'", {"search": True, "col": "pass", "excludeSysDbs": True, "answers": "do you want to dump found=N"}),
+            (("proof",), "Proof of exploitation", {"proof": True, "trafficFile": workspace.trafficFile}),
+            (("sql", None, None, None, None, 1, 0, "SELECT 1"), "SELECT 1", {"sqlQuery": "SELECT 1"}),
+            (("os", None, None, None, None, 1, 0, "id"), "id", {"osCmd": "id"}),
+            (("file", None, None, None, None, 1, 0, "/etc/passwd"), "/etc/passwd", {"fileRead": "/etc/passwd"}),
+        ):
+            self.assertEqual(workspace.action(*arguments), (label, expected))
+        for kind in ("rows", "search", "sql", "os", "file", "foo"):
+            self.assertRaises(ui.UIException, workspace.action, kind)
+        self.assertRaises(ui.UIException, self._workspace(bulkFile="urls.txt").action, "databases")
+
+    def test_report_escapes_target_data(self):
+        evil = "<script>alert(1)</script>"
+        workspace = self._workspace(url="http://t/?id=1")
+        job = _Job("scan", [("TARGET", {"url": "http://t/", "query": evil, "data": evil}), ("TECHNIQUES", [{"place": "GET", "parameter": evil, "data": [{"technique": evil, "title": evil, "payload": evil + "%s"}]}]), ("BANNER", evil), ("DBS", [evil]), ("TABLES", {evil: [evil]})],
+                   [(CONSOLE_LOG_LEVEL, "sqlmap proved exploitation of the following injection point(s):\n---\n%s\n---" % evil)], proof=True)
+        job.started, job.stopped = 1, False
+        workspace.jobs = [job]
+        workspace.model = lambda: ui.buildModel([job])[0]
+        report = ui.createReport(workspace)
+        self.assertNotIn("<script", report)
+        self.assertGreater(report.count("&lt;script&gt;"), 8)
+        for template in ("## %s", "- %s", "**%s**", "`%s`", "| %s |\n| --- |\n| %s |", "```http\n%s\n```", "```http\n%s", "`%s", "| %s"):
+            self.assertNotIn("<script", ui.renderMarkdown(template.replace("%s", evil)))
+
+
+@unittest.skipIf(tui.curses is None, "missing 'curses'")
+class TestPaste(unittest.TestCase):
+    def test_bytes(self):
+        class _Screen(object):                                             # Note: without get_wch() (e.g. Python 2)
+            keys = list(bytearray(u"[200~http://t/?id=\u010da\x1b[201~".encode("utf8")))
+            timeout = lambda self, value: None
+            getch = lambda self: self.keys.pop(0) if self.keys else -1
+
+        instance = tui.Tui.__new__(tui.Tui)
+        instance.stdscr = _Screen()
+        self.assertEqual(instance.readEscape(), ("paste", u"http://t/?id=\u010da"))
+
+
+class TestTerminalText(unittest.TestCase):
+    def test_clean_text(self):
+        printable = u"".join(chr(_) for _ in range(32, 127))
+        self.assertEqual(tui.cleanText(printable), printable)
+        self.assertEqual(tui.cleanText(u"a\x1b]0;x\x07b\u202ec\x9bd"), u"a ]0;x b c d")
+
+
+class TestJobs(unittest.TestCase):
+    """Runs of a workspace, with the process of sqlmap being replaced"""
+
+    def setUp(self):
+        class _Process(object):
+            returncode, output = None, b""
+
+            def __init__(self, args, stdout=None, env=None, **kwargs):
+                if self.output is None:
+                    raise OSError("no such file")
+                self.config, self.env, self.signals = args[-1], env, []
+                stdout.write(self.output)
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self):
+                return self.returncode
+
+            def terminate(self):
+                self.signals.append("terminate")
+
+            def kill(self):
+                self.signals.append("kill")
+                self.returncode = -9
+
+        class _Subprocess(object):
+            Popen, STDOUT = _Process, subprocess.STDOUT
+
+        self.saved = ui.subprocess, api.DataStore.current_db, api.DataStore.tasks, api.Database.filepath
+        self.process, ui.subprocess = _Process, _Subprocess
+        api.Database.filepath = ":memory:"
+        api.DataStore.current_db, api.DataStore.tasks = api.Database(), {}
+        api.DataStore.current_db.connect()
+        api.DataStore.current_db.init()
+
+        self.engine = ui.Engine.__new__(ui.Engine)
+        self.engine.directory, self.engine.workspaces = tempfile.mkdtemp(), []
+
+    def tearDown(self):
+        for workspace in self.engine.workspaces:
+            workspace.kill()
+        api.DataStore.current_db.disconnect()
+        ui.subprocess, api.DataStore.current_db, api.DataStore.tasks, api.Database.filepath = self.saved
+        shutil.rmtree(self.engine.directory)
+
+    def _workspace(self, **options):
+        self.engine.workspaces.append(ui.Workspace(self.engine, options))
+        return self.engine.workspaces[-1]
+
+    def _status(self, workspace):
+        return [_.status for _ in workspace.jobs]
+
+    def _log(self, job, message, level="INFO"):
+        api.DataStore.current_db.execute("INSERT INTO logs VALUES(NULL, ?, ?, ?, ?)", (job.taskid, "00:00:00", level, message))
+
+    def test_queue(self):
+        workspace, other, foreign = self._workspace(url="http://t/?id=1", cookie="secret"), self._workspace(url="http://T:81/"), self._workspace(url="http://u/")
+        first, second = workspace.action("databases"), workspace.action("tables")
+        self.assertIs(workspace.action("databases"), first)     # e.g. impatient double click
+        self.assertEqual(workspace.current()["message"], "waiting for the other scan of the same host to finish")
+        third = other.action("databases")
+        foreign.action("databases")
+        self.assertFalse(workspace.running)
+        for _ in self.engine.workspaces * 2:
+            _.tick()
+        self.assertTrue(workspace.running)
+        self.assertEqual([self._status(_) for _ in self.engine.workspaces], [["running", "queued"], ["queued"], ["running"]])     # one at a time per host (Note: shared session file)
+
+        with open(first.process.config) as f:
+            content = f.read()
+        for _ in ("cookie = secret", "getdbs = True", "taskid = %s" % first.taskid):
+            self.assertIn(_, content)
+        self.assertIn(ui.CONSOLE_LOG_ENV, first.process.env)
+
+        # value being retrieved
+        self.assertEqual((workspace.current()["message"], workspace.current()["partial"]), ("starting", None))
+        self._log(first, "x", CONSOLE_LOG_LEVEL)
+        self._log(first, "fetching")
+        self._log(first, "y", CONSOLE_LOG_LEVEL)
+        self._log(first, "---", CONSOLE_LOG_LEVEL)
+        for status, value in ((0, "answered\\nsho"), (1, "done")):
+            api.DataStore.current_db.execute("INSERT INTO data VALUES(NULL, ?, ?, ?, ?)", (first.taskid, status, 1, '"%s"' % value))
+        current = workspace.current()
+        self.assertEqual((current["id"], current["kind"], current["status"], current["message"], current["partial"]), (first.jobid, "databases", "running", "fetching", "sho"))
+        self.assertEqual([_["message"] for _ in first.log()], ["x", "fetching", "y"])
+        self.assertEqual([_["message"] for _ in first.log(last=first.log()[0]["id"], limit=2)], ["y"])
+
+        first.process.returncode = 0
+        for _ in self.engine.workspaces:
+            _.tick()
+        self.assertEqual([self._status(_) for _ in self.engine.workspaces], [["done", "running"], ["queued"], ["running"]])
+        self.assertFalse(os.path.exists(first.process.config))
+        self.assertIsNot(workspace.action("databases"), first)
+
+        second.process.returncode = 1
+        other.tick()        # not collected yet
+        self.assertEqual(third.status, "queued")
+        workspace.stop()
+        workspace.tick()
+        other.tick()
+        self.assertEqual([self._status(_) for _ in self.engine.workspaces], [["done", "stopped", "stopped"], ["running"], ["running"]])
+
+    def test_failure(self):
+        workspace = self._workspace(url="http://t/?id=1")
+
+        # console output is used if there is nothing else
+        self.process.output = b"Traceback"
+        job = workspace.action("databases")
+        workspace.tick()
+        job.process.returncode = 1
+        self.assertEqual(job.status, "running")
+        workspace.tick()
+        self.assertEqual(job.status, "failed")
+        self.assertEqual([(_["level"], _["message"]) for _ in job.log()], [("CRITICAL", "Traceback")])
+
+        job = workspace.action("databases")
+        workspace.tick()
+        self._log(job, "foo")
+        job.process.returncode = 0
+        workspace.tick()
+        self.assertEqual((job.status, [_["message"] for _ in job.log()]), ("done", ["foo"]))
+
+        self.process.output = None
+        job = workspace.action("databases")
+        workspace.tick()
+        self.assertEqual((job.status, workspace.running, len(job.log())), ("failed", False, 1))
+        self.assertIsNone(workspace.current())
+        self.assertIn("no such file", workspace.model()["warnings"][-1]["message"])
+        self.assertIsNone(job.configFile)
+        self.assertIsNone(job.output)
+        self.assertEqual([_ for _ in os.listdir(self.engine.directory) if _.startswith(ui.MKSTEMP_PREFIX.CONFIG)], [])
+
+    def test_stop(self):
+        workspace = self._workspace(url="http://t/?id=1")
+        first, second = workspace.action("databases"), workspace.action("tables")
+        workspace.tick()
+        workspace.stop()
+        workspace.stop()
+        workspace.tick()
+        self.assertEqual((self._status(workspace), first.process.signals, second.process), (["stopping", "stopped"], ["terminate"], None))
+        self.assertEqual(workspace.current()["status"], "stopping")
+        self.engine.remove(workspace)
+        self.assertEqual((self._status(workspace), first.process.signals), (["stopped", "stopped"], ["terminate", "kill"]))
+        self.assertEqual((self.engine.workspaces, api.DataStore.tasks), ([], {}))
+        self.assertFalse(os.path.exists(first.process.config))
+
+    def test_model_is_refreshed(self):
+        workspace = self._workspace(url="http://t/?id=1")
+        job = workspace.action("rows", "shop", "users", limit=0)
+        workspace.tick()
+        self.assertIs(workspace.model(), workspace.model())
+        self.assertIsNone(workspace.rows("shop", "users"))
+        api.DataStore.current_db.execute("INSERT INTO data VALUES(NULL, ?, ?, ?, ?)", (job.taskid, 1, api.CONTENT_TYPE.DUMP_TABLE, json.dumps({"__infos__": {"db": "shop", "table": "users", "count": 3}, "id": {"length": 2, "values": ["1", "2", "3"]}})))
+        self.assertEqual(workspace.rows("shop", "users"), {"columns": ["id"], "rows": [["1"], ["2"], ["3"]], "total": 3, "first": 1, "where": None})
+        self.assertEqual(workspace.rows("shop", "users", 1, 1)["rows"], [["2"]])
+        self.assertEqual(workspace.rows("shop", "users", 1, None)["rows"], [["2"], ["3"]])
+
+    def test_scan(self):
+        self.engine.groups = [{"options": [{"dest": "url", "flag": "--url", "type": "string", "default": None}, {"dest": "getDbs", "flag": "--dbs", "type": "bool", "default": None}]}]
+        self.assertRaises(ui.UIException, self.engine.scan, {"getDbs": True})
+        workspace = self.engine.scan({"url": "http://t/", "getDbs": True})
+        self.assertEqual([(_.kind, _.values) for _ in workspace.jobs], [("scan", {"url": "http://t/", "getDbs": True})])
+        self.assertIs(self.engine.get(workspace.id), workspace)
+        self.assertRaises(ui.UIException, self.engine.get, "foo")
+
+    def test_history(self):
+        saved = paths.SQLMAP_OUTPUT_PATH
+        try:
+            paths.SQLMAP_OUTPUT_PATH = os.path.join(self.engine.directory, "out[put]")
+            for i, (name, content) in enumerate((("a", "http://a/?id=1 (GET)  # sqlmap.py -u x\n\nfoo"), ("b", "http://b/ (POST)  # sqlmap.py\n\nid=1\n\nx"), ("c", "c.txt"), ("d", "http://d/ (POST)"))):
+                directory = os.path.join(paths.SQLMAP_OUTPUT_PATH, name, "dump", "db")
+                os.makedirs(directory)
+                open(os.path.join(directory, "t.csv"), "w").close()
+                filename = os.path.join(paths.SQLMAP_OUTPUT_PATH, name, "target.txt")
+                with open(filename, "wb") as f:     # Note: no newline translation (i.e. as written by sqlmap)
+                    f.write(content.encode("utf-8"))
+                os.utime(filename, (1000 + i, 1000 + i))
+            os.mkdir(os.path.join(paths.SQLMAP_OUTPUT_PATH, "e"))
+            os.mkdir(os.path.join(paths.SQLMAP_OUTPUT_PATH, "e", "target.txt"))     # Note: something that can't be read
+            expected = [{"url": "http://d/", "data": None, "time": 1003, "dumps": 1}, {"url": "http://b/", "data": "id=1\n\nx", "time": 1001, "dumps": 1}, {"url": "http://a/?id=1", "data": None, "time": 1000, "dumps": 1}]
+            if hasattr(ui.glob, "escape"):      # Note: missing in Python 2
+                self.assertEqual(ui.getHistory(), expected)
+                self.assertEqual(ui.getHistory(1), expected[:1])
+        finally:
+            paths.SQLMAP_OUTPUT_PATH = saved
+
+
+class TestExplore(unittest.TestCase):
+    def test_target_from_request_log(self):
+        # method, headers, cookie and JSON body of such target are available only inside of the log
+        class _Workspace(object):
+            def __init__(self, options, url):
+                self.options, self.url = options, url
+
+            def baseOptions(self):
+                return self.options
+
+            def model(self):
+                return {"targets": [{"url": self.url, "data": None}]}
+
+        engine = ui.Engine.__new__(ui.Engine)
+        engine.scan = lambda options: options
+
+        options = engine.explore(_Workspace({"logFile": "burp.log", "level": 2}, "http://www.target.com:80/a.php?id=1"), 0)
+        self.assertEqual((options["logFile"], options["level"], options.get("url")), ("burp.log", 2, None))
+        for url, expected in (("http://www.target.com:80/a.php?id=1", True), ("http://www.target.com/a.php?id=1", True), ("http://www.target.com/a.php?id=10", False), ("http://www.target.com/b.php?id=1", False)):
+            self.assertEqual(re.search(options["scope"], url) is not None, expected, msg=url)
+
+        options = engine.explore(_Workspace({"bulkFile": "urls.txt"}, "http://www.target.com/?id=1"), 0)
+        self.assertEqual((options["url"], options.get("bulkFile")), ("http://www.target.com/?id=1", None))
+
+
+class TestTerminalKeys(unittest.TestCase):
+    @unittest.skipIf(tui.curses is None, "missing 'curses'")
+    def test_explore_tenth_target(self):
+        # Note: letter 'j' is used for scrolling too
+        class _Workspace(object):
+            multiple = True
+
+            def model(self):
+                return {"targets": [{"injections": [_]} for _ in range(10)]}
+
+        explored = []
+        instance = tui.Tui.__new__(tui.Tui)
+        instance.resetWork()
+        for key in "aj":
+            instance.workspace = _Workspace()
+            instance.engine = type("Engine", (), {"explore": lambda self, workspace, index: explored.append(index)})()
+            instance.keyFindings("char", key)
+        self.assertEqual(explored, [0, 9])
+
+    @unittest.skipIf(tui.curses is None, "missing 'curses'")
+    def test_option_value_is_taken_as_typed(self):
+        instance = tui.Tui.__new__(tui.Tui)
+        instance.resetNew()
+        instance.optionsFilter, instance.optionsIndex = tui.Field(), 0
+        instance.engine = type("Engine", (), {"command": lambda self, options: None, "groups": [{"title": "Injection", "options": [{"dest": "suffix", "flag": "--suffix", "label": "--suffix", "help": "", "type": "string", "default": None}]}]})()
+        for value in (" -- ", "') "):
+            instance.keyOptions("char", "\n")
+            instance.keyPrompt("char", "\x15")
+            instance.keyPrompt("paste", "%s\n" % value)
+            instance.keyPrompt("char", "\n")
+            self.assertEqual(instance.options()["suffix"], value)
+
+        # Note: zero used to be presented as an empty value, hence lost on confirmation
+        self.assertEqual(tui.Field(0).value, "0")
+        self.assertEqual(tui.Field(None).value, "")
+
+    @unittest.skipIf(tui.curses is None, "missing 'curses'")
+    def test_new_scan_presets_match_options(self):
+        instance = tui.Tui.__new__(tui.Tui)
+        instance.resetNew("sqlmap -u http://t/?id=1 --level=3 --risk=2 --threads=8")
+        instance.engine = _Engine()
+        instance.parse()
+        self.assertEqual((instance.options().get("level"), instance.options().get("risk"), instance.options().get("threads")), (3, 2, 8))
+        rows = dict((label, (value, hint, action)) for label, value, hint, action in instance.rowsNew())
+        self.assertIn("Deep", rows["Thoroughness"][0])
+        self.assertIn("Custom", rows["Speed"][0])
+
+        rows["Thoroughness"][2](1)      # Everything
+        self.assertEqual((instance.options().get("level"), instance.options().get("risk")), (5, 3))
+        rows = dict((label, (value, hint, action)) for label, value, hint, action in instance.rowsNew())
+        rows["Thoroughness"][2](1)      # Quick
+        self.assertEqual((instance.options().get("level", 1), instance.options().get("risk", 1)), (1, 1))
+        rows = dict((label, (value, hint, action)) for label, value, hint, action in instance.rowsNew())
+        self.assertIn("Quick", rows["Thoroughness"][0])
+
+        rows["Speed"][2](1)             # Normal
+        self.assertEqual(instance.options().get("threads"), 4)
+        rows = dict((label, (value, hint, action)) for label, value, hint, action in instance.rowsNew())
+        rows["Speed"][2](-1)            # Gentle
+        self.assertEqual(instance.options().get("threads", 1), 1)
+        rows = dict((label, (value, hint, action)) for label, value, hint, action in instance.rowsNew())
+        self.assertIn("Gentle", rows["Speed"][0])
+
+        # Note: presets of a replaced target must not stay behind
+        instance.resetNew("sqlmap -u http://t/?id=1 --level=3 --risk=2")
+        instance.parse()
+        instance.target.value = "http://t/?id=1"
+        instance.parse()
+        self.assertEqual(instance.options().get("level"), None)
+
+    @unittest.skipIf(tui.curses is None, "missing 'curses'")
+    def test_tree_count_uses_selected_table(self):
+        calls = []
+
+        class _Workspace(object):
+            multiple = False
+
+            def model(self):
+                return {"targets": [{"injections": [{}]}], "dbs": ["shop"], "tables": {"shop": {"users": {"count": None, "columns": {}, "loaded": 0}}}}
+
+            def action(self, *args, **kwargs):
+                calls.append((args, kwargs))
+
+            def rows(self, *args, **kwargs):
+                return None
+
+        instance = tui.Tui.__new__(tui.Tui)
+        instance.resetWork()
+        instance.workspace = _Workspace()
+        instance.open = {"shop"}
+        instance.node = 1
+        self.assertTrue(instance.keyData("char", "c"))
+        self.assertEqual(calls, [(("count",), {"db": "shop", "table": "users"})])
+
+    @unittest.skipIf(tui.curses is None, "missing 'curses'")
+    def test_keys_are_ignored_in_too_small_terminal(self):
+        pressed = []
+        instance = tui.Tui.__new__(tui.Tui)
+        instance.prompt, instance.screen, instance.quit = None, "work", False
+        instance.keyWork = lambda kind, key: pressed.append(key)
+        for size in ((tui.MIN_HEIGHT - 1, 80), (24, tui.MIN_WIDTH - 1), (24, 80)):
+            instance.stdscr = type("Screen", (), {"getmaxyx": lambda self: size})()
+            instance.handle("key", tui.curses.KEY_UP)
+        self.assertEqual(pressed, [tui.curses.KEY_UP])
+        instance.stdscr = type("Screen", (), {"getmaxyx": lambda self: (1, 1)})()
+        instance.handle("key", tui.curses.KEY_F10)
+        self.assertTrue(instance.quit)
+
+    @unittest.skipIf(tui.curses is None, "missing 'curses'")
+    def test_terminal_without_cursor_hiding(self):
+        class _Screen(object):
+            keypad = timeout = lambda self, value: None
+
+        class _Tui(tui.Tui):
+            initColors = lambda self: None
+
+        def _failing(visibility):
+            raise tui.curses.error("curs_set() returned ERR")
+
+        saved = tui.curses.curs_set
+        try:
+            tui.curses.curs_set = _failing
+            self.assertEqual(_Tui(_Screen(), None).screen, "new")
+        finally:
+            tui.curses.curs_set = saved
+
+
+class _Engine(object):
+    groups, workspaces = [], []
+
+    def parse(self, text, extra=None):
+        return ui.parseTarget(text)
+
+
+class TestServer(unittest.TestCase):
+    def setUp(self):
+        self.tokens = gui.Tokens()
+        self.server = gui.createServer(gui.createApp(_Engine(), self.tokens), 0)
+        thread = threading.Thread(target=self.server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _request(self, path, body=None, token=None, host="127.0.0.1"):
+        connection = _http_client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+        try:
+            headers = {"Content-Type": "application/json", "Host": host}
+            if token:
+                headers["X-Token"] = token
+            connection.request("GET" if body is None else "POST", path, None if body is None else json.dumps(body), headers)
+            response = connection.getresponse()
+            return response.status, response.read().decode("utf-8"), dict((key.lower(), value) for key, value in response.getheaders())
+        finally:
+            connection.close()
+
+    def test_static(self):
+        for path in gui.STATIC_FILES:
+            status, content, headers = self._request(path)
+            self.assertEqual(status, 200)
+            self.assertIn("default-src 'none'", headers["content-security-policy"])
+        self.assertEqual(self._request("/../gui.js")[0], 404)
+
+    def test_authentication(self):
+        body = {"text": "http://www.target.com/?id=1"}
+        self.assertEqual(self._request("/api/parse", body)[0], 401)
+        self.assertEqual(self._request("/api/parse", body, "foobar")[0], 401)
+        self.assertEqual(self._request("/api/login", {"token": "foobar"})[0], 400)
+
+        single = self.tokens.single
+        status, content, _ = self._request("/api/login", {"token": single})
+        self.assertEqual(status, 200)
+        self.assertEqual(self._request("/api/login", {"token": single})[0], 400)    # Note: usable only once
+        self.assertEqual(self._request("/api/login", {"token": self.tokens.reusable})[0], 200)
+
+        token = json.loads(content)["token"]
+        self.assertEqual(self._request("/api/parse", body, token)[0], 200)
+        self.assertEqual(self._request("/api/parse", {"text": "foobar"}, token)[0], 400)
+
+    def test_escaped_bytes_do_not_break_response(self):
+        url = "http://www.target.com/?id=C:\\x64\\x22"
+        status, content, _ = self._request("/api/parse", {"text": url}, self.tokens.session)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(content)["options"]["url"], url)
+
+    def test_foreign_connection(self):
+        self.assertIsNone(self.tokens.login(self.tokens.single, False))
+        self.assertIsNotNone(self.tokens.single)                            # Note: must not be spent by others
+        if sys.platform.startswith("linux"):
+            self.assertFalse(gui.isOwnConnection("1", self.server.server_port))
+            self.assertFalse(gui.isOwnConnection(None, None))
+
+    def test_foreign_host(self):
+        self.assertEqual(self._request("/", host="www.attacker.com")[0], 403)
+        self.assertEqual(self._request("/api/parse", {}, self.tokens.session, "www.attacker.com")[0], 403)
+
+
+if __name__ == "__main__":
+    unittest.main()

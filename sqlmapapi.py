@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 
 """
-Copyright (c) 2006-2024 sqlmap developers (https://sqlmap.org/)
+Copyright (c) 2006-2026 sqlmap developers (https://sqlmap.org)
 See the file 'LICENSE' for copying permission
 """
 
@@ -81,7 +81,7 @@ except ImportError:
 
 def main():
     """
-    REST-JSON API main function
+    REST API main function
     """
 
     dirtyPatches()
@@ -95,24 +95,30 @@ def main():
 
     # Parse command line options
     apiparser = ArgumentParser()
-    apiparser.add_argument("-s", "--server", help="Run as a REST-JSON API server", action="store_true")
-    apiparser.add_argument("-c", "--client", help="Run as a REST-JSON API client", action="store_true")
-    apiparser.add_argument("-H", "--host", help="Host of the REST-JSON API server (default \"%s\")" % RESTAPI_DEFAULT_ADDRESS, default=RESTAPI_DEFAULT_ADDRESS)
-    apiparser.add_argument("-p", "--port", help="Port of the REST-JSON API server (default %d)" % RESTAPI_DEFAULT_PORT, default=RESTAPI_DEFAULT_PORT, type=int)
+    apiparser.add_argument("-s", "--server", help="Run as a REST API server", action="store_true")
+    apiparser.add_argument("-c", "--client", help="Run as a REST API client", action="store_true")
+    apiparser.add_argument("-H", "--host", help="Host of the REST API server (default \"%s\")" % RESTAPI_DEFAULT_ADDRESS, default=RESTAPI_DEFAULT_ADDRESS)
+    apiparser.add_argument("-p", "--port", help="Port of the REST API server (default %d)" % RESTAPI_DEFAULT_PORT, default=RESTAPI_DEFAULT_PORT, type=int)
     apiparser.add_argument("--adapter", help="Server (bottle) adapter to use (default \"%s\")" % RESTAPI_DEFAULT_ADAPTER, default=RESTAPI_DEFAULT_ADAPTER)
     apiparser.add_argument("--database", help="Set IPC database filepath (optional)")
-    apiparser.add_argument("--username", help="Basic authentication username (optional)")
-    apiparser.add_argument("--password", help="Basic authentication password (optional)")
+    apiparser.add_argument("--username", help="Basic authentication username")
+    apiparser.add_argument("--password", help="Basic authentication password")
     (args, _) = apiparser.parse_known_args() if hasattr(apiparser, "parse_known_args") else apiparser.parse_args()
 
+    if (args.server or args.client) and not all((args.username, args.password)):
+        apiparser.error("--username and --password are mandatory for REST API server/client usage")
 
     # Start the client or the server
+    result = None
     if args.server:
-        server(args.host, args.port, adapter=args.adapter, username=args.username, password=args.password, database=args.database)
+        result = server(args.host, args.port, adapter=args.adapter, username=args.username, password=args.password, database=args.database)
     elif args.client:
-        client(args.host, args.port, username=args.username, password=args.password)
+        result = client(args.host, args.port, username=args.username, password=args.password)
     else:
         apiparser.print_help()
+
+    if result is False:
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

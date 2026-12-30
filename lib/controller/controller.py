@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 
 """
-Copyright (c) 2006-2024 sqlmap developers (https://sqlmap.org/)
+Copyright (c) 2006-2026 sqlmap developers (https://sqlmap.org)
 See the file 'LICENSE' for copying permission
 """
 
@@ -16,6 +16,7 @@ from lib.controller.action import action
 from lib.controller.checks import checkConnection
 from lib.controller.checks import checkDynParam
 from lib.controller.checks import checkInternet
+from lib.controller.checks import checkJWT
 from lib.controller.checks import checkNullConnection
 from lib.controller.checks import checkSqlInjection
 from lib.controller.checks import checkStability
@@ -41,6 +42,7 @@ from lib.core.common import readInput
 from lib.core.common import removePostHintPrefix
 from lib.core.common import safeCSValue
 from lib.core.common import showHttpErrorCodes
+from lib.core.common import singleTimeWarnMessage
 from lib.core.common import urldecode
 from lib.core.common import urlencode
 from lib.core.compat import xrange
@@ -68,13 +70,17 @@ from lib.core.exception import SqlmapValueException
 from lib.core.settings import ASP_NET_CONTROL_REGEX
 from lib.core.settings import CSRF_TOKEN_PARAMETER_INFIXES
 from lib.core.settings import DEFAULT_GET_POST_DELIMITER
+from lib.core.settings import NONSQL_TECHNIQUES
 from lib.core.settings import EMPTY_FORM_FIELDS_REGEX
-from lib.core.settings import GOOGLE_ANALYTICS_COOKIE_PREFIX
+from lib.core.settings import GOOGLE_ANALYTICS_COOKIE_REGEX
+from lib.core.settings import HASHDB_STALE_DAYS
 from lib.core.settings import HOST_ALIASES
 from lib.core.settings import IGNORE_PARAMETERS
 from lib.core.settings import LOW_TEXT_PERCENT
 from lib.core.settings import REFERER_ALIASES
 from lib.core.settings import USER_AGENT_ALIASES
+from lib.core.settings import WAF_BLOCK_HTTP_CODES
+from lib.core.settings import WAF_BYPASS_MAX_TRIALS
 from lib.core.target import initTargetEnv
 from lib.core.target import setupTargetEnv
 from lib.utils.hash import crackHashFile
@@ -167,6 +173,61 @@ def _formatInjection(inj):
 
     return data
 
+def _autoWafBypass(place, parameter, value):
+    """
+    Automatic WAF/IPS bypass (offered interactively once a WAF/IPS is detected, cached in
+    kb.wafBypass). The request fingerprint has already been neutralized up-front (non-scanner
+    User-Agent, see checkWaf), so here the empirically-ranked candidate tamper scripts are trialled
+    and the first that RESTORES a confirmed injection is adopted. Re-running checkSqlInjection()
+    through a candidate is itself the validation - it succeeds only if the resulting payload both
+    passes the WAF and stays valid SQL, so junk/incompatible candidates are rejected automatically.
+    """
+
+    from lib.utils.wafbypass import candidateTampers, loadTamper
+
+    retVal = None
+
+    savedTamper = kb.tamperFunctions
+    savedTechnique = conf.technique
+    if not savedTechnique or PAYLOAD.TECHNIQUE.BOOLEAN in savedTechnique:    # Note: otherwise, found injection couldn't be used afterwards
+        conf.technique = [PAYLOAD.TECHNIQUE.BOOLEAN]    # bound each trial to a quick boolean re-check
+
+    candidates = candidateTampers(identifiedWafs=kb.identifiedWafs)
+
+    try:
+        for count, name in enumerate(candidates):
+            if count >= WAF_BYPASS_MAX_TRIALS:
+                break
+
+            function = loadTamper(name)
+            if function is None:
+                continue
+
+            kb.tamperFunctions = [function]
+            logger.info("trying to bypass the WAF/IPS with tamper script '%s'" % name)
+
+            injection = checkSqlInjection(place, parameter, value)
+            if getattr(injection, "place", None) is not None and NOTE.FALSE_POSITIVE_OR_UNEXPLOITABLE not in injection.notes:
+                logger.info("bypassed the WAF/IPS by using tamper script '%s' (with a non-scanner User-Agent)" % name)
+                logger.info("the same result can be reproduced manually with switch '--random-agent' and tamper script '%s'" % name)
+                retVal = injection
+                return retVal
+
+            if kb.droppingRequests and count >= 2:
+                logger.warning("target keeps dropping requests, giving up on the WAF/IPS bypass")
+                break
+    finally:
+        conf.technique = savedTechnique
+        if retVal is None:      # nothing worked - leave tampering untouched
+            kb.tamperFunctions = savedTamper
+            # honest bail: say it could not be bypassed and what to try manually
+            logger.warning("unable to automatically bypass the WAF/IPS. You are advised to try options '--tamper', '--delay' and/or '--proxy'")
+
+    return retVal
+
+def _targetInfo():
+    return {"url": conf.url, "query": conf.parameters.get(PLACE.GET), "data": conf.parameters.get(PLACE.POST)}
+
 def _showInjections():
     if conf.wizard and kb.wizardMode:
         kb.wizardMode = False
@@ -178,14 +239,50 @@ def _showInjections():
         header = "sqlmap resumed the following injection point(s) from stored session"
 
     if conf.api:
-        conf.dumper.string("", {"url": conf.url, "query": conf.parameters.get(PLACE.GET), "data": conf.parameters.get(PLACE.POST)}, content_type=CONTENT_TYPE.TARGET)
+        conf.dumper.string("", _targetInfo(), content_type=CONTENT_TYPE.TARGET)
         conf.dumper.string("", kb.injections, content_type=CONTENT_TYPE.TECHNIQUES)
     else:
+        # --report-json: capture the same TECHNIQUES structure the API emits, without printing it (the
+        # human-readable injection points are rendered just below); TARGET is reported per target in start()
+        if conf.reportJson:
+            conf.dumper._reportData(kb.injections, CONTENT_TYPE.TECHNIQUES)
+
         data = "".join(set(_formatInjection(_) for _ in kb.injections)).rstrip("\n")
         conf.dumper.string(header, data)
 
+    # when results were resumed (no test requests this run), nudge if the session file is stale -
+    # this is the common "why is it showing old/unexpected results?" confusion
+    if kb.testQueryCount == 0 and not conf.freshQueries:
+        try:
+            days = int((time.time() - os.path.getmtime(conf.hashDBFile)) / (24 * 3600))
+        except (OSError, IOError, TypeError):
+            days = 0
+
+        if days >= HASHDB_STALE_DAYS:
+            warnMsg = "results above were resumed from a session file last updated %d days ago, " % days
+            warnMsg += "so they may be stale. Rerun with '--flush-session' to retest "
+            warnMsg += "or '--fresh-queries' to ignore cached query results"
+            logger.warning(warnMsg)
+
+        # Note: session is bound to the path only, while (e.g.) 'index.php?page=news&id=1' and 'index.php?page=about&id=1' can be completely different pages (exceptions: random form values and anti-CSRF tokens)
+        delimiter = conf.paramDel or DEFAULT_GET_POST_DELIMITER
+        changed = set()
+        for injection in kb.injections:
+            if injection.place in (PLACE.GET, PLACE.POST) and not conf.forms and delimiter in (conf.parameters.get(injection.place) or ""):
+                payloads = [urldecode(_.payload, convall=True) for _ in injection.data.values()]
+                for part in urldecode(conf.parameters[injection.place], convall=True).split(delimiter):
+                    name = part.split('=')[0]
+                    if part and name not in (injection.parameter, conf.csrfToken) and not any(part in _.split(delimiter) for _ in payloads):
+                        changed.add(name)
+
+        if changed:
+            warnMsg = "results above were resumed from a session made with different value(s) "
+            warnMsg += "of parameter(s) '%s'. If that makes it a different page, " % ', '.join(sorted(changed))
+            warnMsg += "rerun with '--flush-session' to retest"
+            logger.warning(warnMsg)
+
     if conf.tamper:
-        warnMsg = "changes made by tampering scripts are not "
+        warnMsg = "changes made by tamper scripts are not "
         warnMsg += "included in shown payload content(s)"
         logger.warning(warnMsg)
 
@@ -201,14 +298,13 @@ def _randomFillBlankFields(value):
         message = "do you want to fill blank fields with random values? [Y/n] "
 
         if readInput(message, default='Y', boolean=True):
-            for match in re.finditer(EMPTY_FORM_FIELDS_REGEX, retVal):
+            def _fill(match):
                 item = match.group("result")
-                if not any(_ in item for _ in IGNORE_PARAMETERS) and not re.search(ASP_NET_CONTROL_REGEX, item):
-                    newValue = randomStr() if not re.search(r"^id|id$", item, re.I) else randomInt()
-                    if item[-1] == DEFAULT_GET_POST_DELIMITER:
-                        retVal = retVal.replace(item, "%s%s%s" % (item[:-1], newValue, DEFAULT_GET_POST_DELIMITER))
-                    else:
-                        retVal = retVal.replace(item, "%s%s" % (item, newValue))
+                if any(_ in item for _ in IGNORE_PARAMETERS) or re.search(ASP_NET_CONTROL_REGEX, item):
+                    return match.group(0)
+                return "%s%s" % (match.group(0), randomStr() if not re.search(r"^id|id=$", item, re.I) else randomInt())
+
+            retVal = re.sub(EMPTY_FORM_FIELDS_REGEX, _fill, retVal)  # Note: in place, as a name can be a part of another one (e.g. name=&username=)
 
     return retVal
 
@@ -230,11 +326,15 @@ def _saveToHashDB():
     _ = hashDBRetrieve(HASHDB_KEYS.KB_ABS_FILE_PATHS, True)
     hashDBWrite(HASHDB_KEYS.KB_ABS_FILE_PATHS, kb.absFilePaths | (_ if isinstance(_, set) else set()), True)
 
+    if not conf.tamper:     # Note: injection(s) can depend on automatically chosen tamper script(s) (e.g. WAF/IPS bypass)
+        hashDBWrite(HASHDB_KEYS.KB_TAMPER_FUNCTIONS, [_.__name__ for _ in kb.tamperFunctions or []], True)
+
     if not hashDBRetrieve(HASHDB_KEYS.KB_CHARS):
         hashDBWrite(HASHDB_KEYS.KB_CHARS, kb.chars, True)
 
     if not hashDBRetrieve(HASHDB_KEYS.KB_DYNAMIC_MARKINGS):
         hashDBWrite(HASHDB_KEYS.KB_DYNAMIC_MARKINGS, kb.dynamicMarkings, True)
+        hashDBWrite(HASHDB_KEYS.KB_DYNAMIC_STRUCTURE, [kb.dynamicStructure, kb.pageStructurallyStable, kb.heavilyDynamic], True)
 
 def _saveToResultsFile():
     if not conf.resultsFP:
@@ -256,12 +356,12 @@ def _saveToResultsFile():
     try:
         for key, value in results.items():
             place, parameter, notes = key
-            line = "%s,%s,%s,%s,%s%s" % (safeCSValue(kb.originalUrls.get(conf.url) or conf.url), place, parameter, "".join(techniques[_][0].upper() for _ in sorted(value)), notes, os.linesep)
+            line = "%s%s" % ((conf.csvDel or ',').join(safeCSValue(_) for _ in (kb.originalUrls.get(conf.url) or conf.url, place, parameter, "".join(techniques[_][0].upper() for _ in sorted(value)), notes)), os.linesep)
             conf.resultsFP.write(line)
 
         conf.resultsFP.flush()
     except IOError as ex:
-        errMsg = "unable to write to the results file '%s' ('%s'). " % (conf.resultsFile, getSafeExString(ex))
+        errMsg = "unable to write to the results file '%s' ('%s')" % (conf.resultsFile, getSafeExString(ex))
         raise SqlmapSystemException(errMsg)
 
 @stackedmethod
@@ -286,8 +386,9 @@ def start():
 
     if conf.configFile and not kb.targets:
         errMsg = "you did not edit the configuration file properly, set "
-        errMsg += "the target URL, list of targets or google dork"
+        errMsg += "the target URL, list of targets or Google dork"
         logger.error(errMsg)
+        os._exitcode = 1
         return False
 
     if kb.targets and isListLike(kb.targets) and len(kb.targets) > 1:
@@ -299,6 +400,11 @@ def start():
 
     for targetUrl, targetMethod, targetData, targetCookie, targetHeaders in kb.targets:
         targetCount += 1
+
+        # --report-json / REST API: give each target its own taskid in the shared collector, so a multi-target
+        # run (e.g. '-m' bulk file) doesn't have later targets overwrite earlier ones (see _reportData/StdDbOut.write)
+        if conf.reportJson or conf.api:
+            kb.reportTaskId = targetCount
 
         try:
             if conf.checkInternet:
@@ -331,11 +437,10 @@ def start():
             conf.httpHeaders = list(initialHeaders)
             conf.httpHeaders.extend(targetHeaders or [])
 
-            if conf.randomAgent or conf.mobile:
-                for header, value in initialHeaders:
-                    if header.upper() == HTTP_HEADER.USER_AGENT.upper():
-                        conf.httpHeaders.append((header, value))
-                        break
+            # Note: explicit command line values override the ones from the target (e.g. request file)
+            for option, header in ((conf.agent or conf.randomAgent or conf.mobile, HTTP_HEADER.USER_AGENT), (conf.referer, HTTP_HEADER.REFERER), (conf.host, HTTP_HEADER.HOST)):
+                if option:
+                    conf.httpHeaders.extend([_ for _ in initialHeaders if _[0].upper() == header.upper()][-1:])
 
             if conf.data:
                 # Note: explicitly URL encode __ ASP(.NET) parameters (e.g. to avoid problems with Base64 encoded '+' character) - standard procedure in web browsers
@@ -350,13 +455,13 @@ def start():
 
             if PLACE.GET in conf.parameters and not any((conf.data, conf.testParameter)):
                 for parameter in re.findall(r"([^=]+)=([^%s]+%s?|\Z)" % (re.escape(conf.paramDel or "") or DEFAULT_GET_POST_DELIMITER, re.escape(conf.paramDel or "") or DEFAULT_GET_POST_DELIMITER), conf.parameters[PLACE.GET]):
-                    paramKey = (conf.hostname, conf.path, PLACE.GET, parameter[0])
+                    paramKey = (conf.hostname, conf.port, conf.path, PLACE.GET, parameter[0])
 
                     if paramKey not in kb.testedParams:
                         testSqlInj = True
                         break
             else:
-                paramKey = (conf.hostname, conf.path, None, None)
+                paramKey = (conf.hostname, conf.port, conf.path, None, None)
                 if paramKey not in kb.testedParams:
                     testSqlInj = True
 
@@ -379,7 +484,7 @@ def start():
                 if conf.forms and conf.method:
                     message = "[%d/%s] Form:\n%s %s" % (targetCount, len(kb.targets) if isListLike(kb.targets) else '?', conf.method, targetUrl)
                 else:
-                    message = "[%d/%s] URL:\n%s %s" % (targetCount, len(kb.targets) if isListLike(kb.targets) else '?', HTTPMETHOD.GET, targetUrl)
+                    message = "[%d/%s] URL:\n%s %s" % (targetCount, len(kb.targets) if isListLike(kb.targets) else '?', conf.method or (HTTPMETHOD.POST if conf.data is not None else HTTPMETHOD.GET), targetUrl)
 
                 if conf.cookie:
                     message += "\nCookie: %s" % conf.cookie
@@ -431,13 +536,26 @@ def start():
                     infoMsg = "testing URL '%s'" % targetUrl
                     logger.info(infoMsg)
 
+            if conf.graphql and PLACE.GET not in conf.parameters:
+                # graphqlScan() is self-contained and operates on the GraphQL
+                # document, not on HTTP parameters. A dummy GET parameter keeps
+                # _setRequestParams() from appending the URI injection marker ('*')
+                # to a bare endpoint URL (which would break detection under
+                # '--batch'); it is discarded by graphqlScan() on entry.
+                conf.parameters[PLACE.GET] = "x"
+
             setupTargetEnv()
 
-            if not checkConnection(suppressOutput=conf.forms):
+            # --report-json: every tested target gets its own group with its identity, also when nothing is found
+            # (otherwise its errors, e.g. connection failures, would have no group to land in)
+            if conf.reportJson:
+                conf.dumper._reportData(_targetInfo(), CONTENT_TYPE.TARGET)
+
+            if not any((conf.graphql,)) and not checkConnection(suppressOutput=conf.forms):
                 continue
 
             if conf.rParam and kb.originalPage:
-                kb.randomPool = dict([_ for _ in kb.randomPool.items() if isinstance(_[1], list)])
+                kb.randomPool = dict(_ for _ in kb.randomPool.items() if isinstance(_[1], list))
 
                 for match in re.finditer(r"(?si)<select[^>]+\bname\s*=\s*[\"']([^\"']+)(.+?)</select>", kb.originalPage):
                     name, _ = match.groups()
@@ -447,13 +565,78 @@ def start():
 
             checkWaf()
 
+            checkJWT()
+
+            if conf.mineParams and not any(conf.get(_) for _ in NONSQL_TECHNIQUES):
+                from lib.utils.paraminer import mineParameters
+                mineParameters()
+
+            if any(conf.get(_) for _ in NONSQL_TECHNIQUES) and (conf.reportJson or conf.resultsFile):
+                singleTimeWarnMessage("'--report-json'/'--results-file' do not (yet) capture non-SQL technique (%s) findings, which are reported on the console only" % '/'.join("--%s" % _ for _ in NONSQL_TECHNIQUES))
+
+            if conf.graphql:
+                from lib.techniques.graphql.inject import graphqlScan
+                graphqlScan()
+                continue
+
+            if conf.nosql:
+                from lib.techniques.nosql.inject import nosqlScan
+                nosqlScan()
+                continue
+
+            if conf.ldap:
+                from lib.techniques.ldap.inject import ldapScan
+                ldapScan()
+                continue
+
+            if conf.xpath:
+                from lib.techniques.xpath.inject import xpathScan
+                xpathScan()
+                continue
+
+            if conf.ssti:
+                from lib.techniques.ssti.inject import sstiScan
+                sstiScan()
+                continue
+
+            if conf.xslt:
+                from lib.techniques.xslt.inject import xsltScan
+                xsltScan()
+                continue
+
+            if conf.xxe:
+                from lib.techniques.xxe.inject import xxeScan
+                xxeScan()
+                continue
+
+            if conf.hql:
+                from lib.techniques.hql.inject import hqlScan
+                hqlScan()
+                continue
+
+            if conf.sparql:
+                from lib.techniques.sparql.inject import sparqlScan
+                sparqlScan()
+                continue
+
+            if conf.odata:
+                from lib.techniques.odata.inject import odataScan
+                odataScan()
+                continue
+
+            if conf.jwt:
+                from lib.techniques.jwt.inject import jwtScan
+                jwtScan()
+                continue
+
             if conf.nullConnection:
                 checkNullConnection()
 
             if (len(kb.injections) == 0 or (len(kb.injections) == 1 and kb.injections[0].place is None)) and (kb.injection.place is None or kb.injection.parameter is None):
-                if not any((conf.string, conf.notString, conf.regexp)) and PAYLOAD.TECHNIQUE.BOOLEAN in conf.technique:
-                    # NOTE: this is not needed anymore, leaving only to display
-                    # a warning message to the user in case the page is not stable
+                if not any((conf.string, conf.notString, conf.regexp)) and any(_ in conf.technique for _ in (PAYLOAD.TECHNIQUE.BOOLEAN, PAYLOAD.TECHNIQUE.UNION)):
+                    # NOTE: besides the not-stable warning, this marks dynamic content for removal, which
+                    # UNION column-count detection relies on too (it compares pages) - so it must run when
+                    # UNION is tested even if BOOLEAN is excluded (e.g. '--technique=U' on a dynamic page)
                     checkStability()
 
                 # Do a little prioritization reorder of a testable parameter list
@@ -475,7 +658,7 @@ def start():
                     skip |= (place == PLACE.REFERER and (kb.testOnlyCustom or conf.level < 3))
 
                     # --param-filter
-                    skip |= (len(conf.paramFilter) > 0 and place.upper() not in conf.paramFilter)
+                    skip |= (len(conf.paramFilter) > 0 and place.upper() not in conf.paramFilter and place.upper().replace("(CUSTOM) ", "") not in conf.paramFilter)  # Note: e.g. POST for JSON/XML (i.e. '(custom) POST') too
 
                     # Test Host header only if
                     # --level >= 5
@@ -510,7 +693,7 @@ def start():
 
                         kb.vainRun = False
                         testSqlInj = True
-                        paramKey = (conf.hostname, conf.path, place, parameter)
+                        paramKey = (conf.hostname, conf.port, conf.path, place, parameter)
 
                         if kb.processUserMarks:
                             if testSqlInj and place not in (PLACE.CUSTOM_POST, PLACE.CUSTOM_HEADER, PLACE.URI):
@@ -550,7 +733,7 @@ def start():
                             infoMsg = "skipping %sparameter '%s'" % ("%s " % paramType if paramType != parameter else "", parameter)
                             logger.info(infoMsg)
 
-                        elif conf.paramExclude and (re.search(conf.paramExclude, parameter, re.I) or kb.postHint and re.search(conf.paramExclude, parameter.split(' ')[-1], re.I) or re.search(conf.paramExclude, place, re.I)):
+                        elif conf.paramExclude and (re.search(conf.paramExclude, parameter, re.I) or kb.postHint and re.search(conf.paramExclude, parameter.split(' ')[-1], re.I) or re.search(r"\A(?:%s)\Z" % conf.paramExclude, place, re.I)):  # Note: place (e.g. 'Cookie') has to be fully matched (e.g. 'ge' must not exclude 'GET')
                             testSqlInj = False
 
                             infoMsg = "skipping %sparameter '%s'" % ("%s " % paramType if paramType != parameter else "", parameter)
@@ -563,7 +746,7 @@ def start():
                             logger.info(infoMsg)
 
                         # Ignore session-like parameters for --level < 4
-                        elif conf.level < 4 and (parameter.upper() in IGNORE_PARAMETERS or any(_ in parameter.lower() for _ in CSRF_TOKEN_PARAMETER_INFIXES) or parameter.upper().startswith(GOOGLE_ANALYTICS_COOKIE_PREFIX)):
+                        elif conf.level < 4 and (parameter.upper() in IGNORE_PARAMETERS or any(_ in parameter.lower() for _ in CSRF_TOKEN_PARAMETER_INFIXES) or re.search(GOOGLE_ANALYTICS_COOKIE_REGEX, parameter)):
                             testSqlInj = False
 
                             infoMsg = "ignoring %sparameter '%s'" % ("%s " % paramType if paramType != parameter else "", parameter)
@@ -605,6 +788,14 @@ def start():
                                 logger.info(infoMsg)
 
                                 injection = checkSqlInjection(place, parameter, value)
+
+                                # WAF/IPS bypass accepted: the parameter looks injectable (heuristics) but
+                                # the standard payloads were blocked -> try to auto-bypass it (request
+                                # fingerprint neutralization and/or a tamper script)
+                                if getattr(injection, "place", None) is None and kb.wafBypass and check == HEURISTIC_TEST.POSITIVE \
+                                   and not conf.tamper and not kb.tamperFunctions:
+                                    injection = _autoWafBypass(place, parameter, value) or injection
+
                                 proceed = not kb.endDetection
                                 injectable = False
 
@@ -638,7 +829,7 @@ def start():
 
                                         if not readInput(msg, default='N', boolean=True):
                                             proceed = False
-                                            paramKey = (conf.hostname, conf.path, None, None)
+                                            paramKey = (conf.hostname, conf.port, conf.path, None, None)
                                             kb.testedParams.add(paramKey)
 
                                 if not injectable:
@@ -704,11 +895,19 @@ def start():
                         errMsg += "does not match exclusively True responses."
 
                     if not conf.tamper:
-                        errMsg += " If you suspect that there is some kind of protection mechanism "
-                        errMsg += "involved (e.g. WAF) maybe you could try to use "
-                        errMsg += "option '--tamper' (e.g. '--tamper=space2comment')"
+                        if kb.identifiedWafs:
+                            errMsg += " As a WAF/IPS ('%s') was identified during the run, " % ", ".join(kb.identifiedWafs)
+                            errMsg += "you are strongly advised to retry with option '--tamper' (e.g. '--tamper=space2comment')"
+                        elif hashDBRetrieve(HASHDB_KEYS.CHECK_WAF_RESULT, True):
+                            errMsg += " As heuristics detected that the target is protected by some kind of WAF/IPS "
+                            errMsg += "(blocked responses: %d), payloads could have been blocked. " % sum(kb.httpErrorCodes.get(_, 0) for _ in WAF_BLOCK_HTTP_CODES)
+                            errMsg += "You are strongly advised to retry with option '--tamper' (e.g. '--tamper=space2comment')"
+                        else:
+                            errMsg += " If you suspect that there is some kind of protection mechanism "
+                            errMsg += "involved (e.g. WAF) maybe you could try to use "
+                            errMsg += "option '--tamper' (e.g. '--tamper=space2comment')"
 
-                        if not conf.randomAgent:
+                        if not conf.randomAgent and not kb.wafBypass:
                             errMsg += " and/or switch '--random-agent'"
 
                     raise SqlmapNotVulnerableException(errMsg.rstrip('.'))
@@ -729,7 +928,12 @@ def start():
                     condition = True
 
                 if condition:
-                    action()
+                    try:
+                        action()
+                    finally:
+                        if conf.proof:
+                            from lib.utils.prove import proveExploitation
+                            proveExploitation()
 
         except KeyboardInterrupt:
             if kb.lastCtrlCTime and (time.time() - kb.lastCtrlCTime < 1):
@@ -771,6 +975,8 @@ def start():
                 logger.error(errMsg.lstrip(", "))
             else:
                 logger.critical(errMsg)
+                if not isinstance(ex, SqlmapNotVulnerableException):
+                    os._exitcode = 1
                 return False
 
         finally:

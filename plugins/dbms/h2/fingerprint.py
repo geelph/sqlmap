@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 
 """
-Copyright (c) 2006-2024 sqlmap developers (https://sqlmap.org/)
+Copyright (c) 2006-2026 sqlmap developers (https://sqlmap.org)
 See the file 'LICENSE' for copying permission
 """
 
@@ -17,6 +17,7 @@ from lib.core.enums import FORK
 from lib.core.enums import HASHDB_KEYS
 from lib.core.session import setDbms
 from lib.core.settings import H2_ALIASES
+from lib.core.settings import UNKNOWN_DBMS_VERSION
 from lib.request import inject
 from plugins.generic.fingerprint import Fingerprint as GenericFingerprint
 
@@ -78,6 +79,10 @@ class Fingerprint(GenericFingerprint):
 
     def checkDbms(self):
         if not conf.extensiveFp and Backend.isDbmsWithin(H2_ALIASES):
+            # Note: needed for choosing between the (incompatible) schemas of system tables
+            if Backend.getVersion() in (None, UNKNOWN_DBMS_VERSION):
+                Backend.setVersion('2' if inject.checkBooleanExpression("JSON_OBJECT() IS NOT NULL") else '1')
+
             setDbms("%s %s" % (DBMS.H2, Backend.getVersion()))
 
             self.getBanner()
@@ -93,7 +98,7 @@ class Fingerprint(GenericFingerprint):
             infoMsg = "confirming %s" % DBMS.H2
             logger.info(infoMsg)
 
-            result = inject.checkBooleanExpression("ROUNDMAGIC(PI())>=3")
+            result = inject.checkBooleanExpression("ROUNDMAGIC(PI())>=3")    # Note: same check without the blacklisted LEAST()
 
             if not result:
                 warnMsg = "the back-end DBMS is not %s" % DBMS.H2
@@ -102,6 +107,10 @@ class Fingerprint(GenericFingerprint):
                 return False
             else:
                 setDbms(DBMS.H2)
+
+                result = inject.checkBooleanExpression("JSON_OBJECT() IS NOT NULL")
+                version = '2' if result else '1'
+                Backend.setVersion(version)
 
                 self.getBanner()
 
@@ -115,3 +124,10 @@ class Fingerprint(GenericFingerprint):
     def getHostname(self):
         warnMsg = "on H2 it is not possible to enumerate the hostname"
         logger.warning(warnMsg)
+
+    def checkDbmsOs(self, detailed=False):
+        if Backend.getOs():
+            infoMsg = "the back-end DBMS operating system is %s" % Backend.getOs()
+            logger.info(infoMsg)
+        else:
+            self.userChooseDbmsOs()

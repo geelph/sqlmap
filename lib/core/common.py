@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 
 """
-Copyright (c) 2006-2024 sqlmap developers (https://sqlmap.org/)
+Copyright (c) 2006-2026 sqlmap developers (https://sqlmap.org)
 See the file 'LICENSE' for copying permission
 """
 
@@ -13,11 +13,13 @@ import contextlib
 import copy
 import functools
 import getpass
+import hmac
 import hashlib
 import inspect
 import io
 import json
 import keyword
+import linecache
 import locale
 import logging
 import ntpath
@@ -26,8 +28,10 @@ import platform
 import posixpath
 import random
 import re
+import signal
 import socket
 import string
+import struct
 import subprocess
 import sys
 import tempfile
@@ -35,6 +39,7 @@ import threading
 import time
 import types
 import unicodedata
+import zlib
 
 from difflib import SequenceMatcher
 from math import sqrt
@@ -46,17 +51,19 @@ from extra.beep.beep import beep
 from extra.cloak.cloak import decloak
 from lib.core.bigarray import BigArray
 from lib.core.compat import cmp
+from lib.core.compat import codecs_open
 from lib.core.compat import LooseVersion
+from lib.core.compat import RecursionError
 from lib.core.compat import round
 from lib.core.compat import xrange
-from lib.core.convert import base64pickle
-from lib.core.convert import base64unpickle
 from lib.core.convert import decodeBase64
+from lib.core.convert import deserializeValue
 from lib.core.convert import decodeHex
 from lib.core.convert import getBytes
 from lib.core.convert import getText
 from lib.core.convert import getUnicode
 from lib.core.convert import htmlUnescape
+from lib.core.convert import serializeValue
 from lib.core.convert import stdoutEncode
 from lib.core.data import cmdLineOptions
 from lib.core.data import conf
@@ -67,8 +74,10 @@ from lib.core.datatype import OrderedSet
 from lib.core.decorators import cachedmethod
 from lib.core.defaults import defaults
 from lib.core.dicts import DBMS_DICT
+from lib.core.dicts import DBWIRE_MODULES
 from lib.core.dicts import DEFAULT_DOC_ROOTS
 from lib.core.dicts import DEPRECATED_OPTIONS
+from lib.core.dicts import HTML_ENTITIES
 from lib.core.dicts import OBSOLETE_OPTIONS
 from lib.core.dicts import SQL_STATEMENTS
 from lib.core.enums import ADJUST_TIME_DELAY
@@ -103,14 +112,14 @@ from lib.core.exception import SqlmapValueException
 from lib.core.log import LOGGER_HANDLER
 from lib.core.optiondict import optDict
 from lib.core.settings import BANNER
-from lib.core.settings import BOLD_PATTERNS
-from lib.core.settings import BOUNDARY_BACKSLASH_MARKER
+from lib.core.settings import BOLD_PATTERNS_REGEX
 from lib.core.settings import BOUNDED_INJECTION_MARKER
 from lib.core.settings import BRUTE_DOC_ROOT_PREFIXES
 from lib.core.settings import BRUTE_DOC_ROOT_SUFFIXES
 from lib.core.settings import BRUTE_DOC_ROOT_TARGET_MARK
 from lib.core.settings import BURP_REQUEST_REGEX
 from lib.core.settings import BURP_XML_HISTORY_REGEX
+from lib.core.settings import CONFIG_LINE_MARKER
 from lib.core.settings import CRAWL_EXCLUDE_EXTENSIONS
 from lib.core.settings import CUSTOM_INJECTION_MARK_CHAR
 from lib.core.settings import DBMS_DIRECTORY_DICT
@@ -128,14 +137,18 @@ from lib.core.settings import FORCE_COOKIE_EXPIRATION_TIME
 from lib.core.settings import FORM_SEARCH_REGEX
 from lib.core.settings import GENERIC_DOC_ROOT_DIRECTORY_NAMES
 from lib.core.settings import GIT_PAGE
-from lib.core.settings import GITHUB_REPORT_OAUTH_TOKEN
-from lib.core.settings import GOOGLE_ANALYTICS_COOKIE_PREFIX
+from lib.core.settings import GITHUB_REPORT_PAT_TOKEN
+from lib.core.settings import GOOGLE_ANALYTICS_COOKIE_REGEX
 from lib.core.settings import HASHDB_MILESTONE_VALUE
 from lib.core.settings import HOST_ALIASES
 from lib.core.settings import HTTP_CHUNKED_SPLIT_KEYWORDS
+from lib.core.settings import IDENTIFICATOR_CHAR_MARKER
+from lib.core.settings import IDENTIFICATOR_CHAR_MARKER_REGEX
+from lib.core.settings import IDENTIFICATOR_CHAR_REGEX
 from lib.core.settings import IGNORE_PARAMETERS
 from lib.core.settings import IGNORE_SAVE_OPTIONS
 from lib.core.settings import INFERENCE_UNKNOWN_CHAR
+from lib.core.settings import INJECT_HERE_REGEX
 from lib.core.settings import IP_ADDRESS_REGEX
 from lib.core.settings import ISSUES_PAGE
 from lib.core.settings import IS_TTY
@@ -143,12 +156,14 @@ from lib.core.settings import IS_WIN
 from lib.core.settings import LARGE_OUTPUT_THRESHOLD
 from lib.core.settings import LOCALHOST
 from lib.core.settings import MAX_INT
+from lib.core.settings import METADB_SUFFIX
 from lib.core.settings import MIN_ENCODED_LEN_CHECK
 from lib.core.settings import MIN_ERROR_PARSING_NON_WRITING_RATIO
 from lib.core.settings import MIN_TIME_RESPONSES
 from lib.core.settings import MIN_VALID_DELAYED_RESPONSE
 from lib.core.settings import NETSCAPE_FORMAT_HEADER_COOKIES
 from lib.core.settings import NULL
+from lib.core.settings import OPENING_QUOTE_REGEX
 from lib.core.settings import PARAMETER_AMP_MARKER
 from lib.core.settings import PARAMETER_SEMICOLON_MARKER
 from lib.core.settings import PARAMETER_PERCENTAGE_MARKER
@@ -160,6 +175,7 @@ from lib.core.settings import PRINTABLE_CHAR_REGEX
 from lib.core.settings import PROBLEMATIC_CUSTOM_INJECTION_PATTERNS
 from lib.core.settings import PUSH_VALUE_EXCEPTION_RETRY_COUNT
 from lib.core.settings import PYVERSION
+from lib.core.settings import QUOTED_CONFIG_VALUE_REGEX
 from lib.core.settings import RANDOMIZATION_TLDS
 from lib.core.settings import REFERER_ALIASES
 from lib.core.settings import REFLECTED_BORDER_REGEX
@@ -168,31 +184,35 @@ from lib.core.settings import REFLECTED_REPLACEMENT_REGEX
 from lib.core.settings import REFLECTED_REPLACEMENT_TIMEOUT
 from lib.core.settings import REFLECTED_VALUE_MARKER
 from lib.core.settings import REFLECTIVE_MISS_THRESHOLD
+from lib.core.settings import REPLACEMENT_MARKER
+from lib.core.settings import SAFE_HEX_MARKER
 from lib.core.settings import SENSITIVE_DATA_REGEX
 from lib.core.settings import SENSITIVE_OPTIONS
 from lib.core.settings import STDIN_PIPE_DASH
+from lib.core.settings import STRUCTURAL_CLASS_REGEX
+from lib.core.settings import STRUCTURAL_ID_REGEX
+from lib.core.settings import STRUCTURAL_TAG_REGEX
 from lib.core.settings import SUPPORTED_DBMS
 from lib.core.settings import TEXT_TAG_REGEX
+from lib.core.settings import TIME_OUTLIER_MAD_COEFF
 from lib.core.settings import TIME_STDEV_COEFF
 from lib.core.settings import UNICODE_ENCODING
+from lib.core.settings import UPPER_CASE_DBMSES
 from lib.core.settings import UNKNOWN_DBMS_VERSION
 from lib.core.settings import URI_QUESTION_MARKER
 from lib.core.settings import URLENCODE_CHAR_LIMIT
 from lib.core.settings import URLENCODE_FAILSAFE_CHARS
 from lib.core.settings import USER_AGENT_ALIASES
-from lib.core.settings import VERSION_COMPARISON_CORRECTION
 from lib.core.settings import VERSION_STRING
 from lib.core.settings import ZIP_HEADER
 from lib.core.settings import WEBSCARAB_SPLITTER
 from lib.core.threads import getCurrentThreadData
 from lib.utils.safe2bin import safecharencode
-from lib.utils.sqlalchemy import _sqlalchemy
+from lib.utils.safe2bin import safeterminalencode
 from thirdparty import six
-from thirdparty.clientform.clientform import ParseResponse
-from thirdparty.clientform.clientform import ParseError
 from thirdparty.colorama.initialise import init as coloramainit
 from thirdparty.magic import magic
-from thirdparty.odict import OrderedDict
+from collections import OrderedDict
 from thirdparty.six import unichr as _unichr
 from thirdparty.six.moves import collections_abc as _collections
 from thirdparty.six.moves import configparser as _configparser
@@ -312,36 +332,26 @@ class Format(object):
         """
 
         infoStr = ""
-        infoApi = {}
 
         if info and "type" in info:
-            if conf.api:
-                infoApi["%s operating system" % target] = info
-            else:
-                infoStr += "%s operating system: %s" % (target, Format.humanize(info["type"]))
+            infoStr += "%s operating system: %s" % (target, Format.humanize(info["type"]))
 
-                if "distrib" in info:
-                    infoStr += " %s" % Format.humanize(info["distrib"])
+            if "distrib" in info:
+                infoStr += " %s" % Format.humanize(info["distrib"])
 
-                if "release" in info:
-                    infoStr += " %s" % Format.humanize(info["release"])
+            if "release" in info:
+                infoStr += " %s" % Format.humanize(info["release"])
 
-                if "sp" in info:
-                    infoStr += " %s" % Format.humanize(info["sp"])
+            if "sp" in info:
+                infoStr += " %s" % Format.humanize(info["sp"])
 
-                if "codename" in info:
-                    infoStr += " (%s)" % Format.humanize(info["codename"])
+            if "codename" in info:
+                infoStr += " (%s)" % Format.humanize(info["codename"])
 
         if "technology" in info:
-            if conf.api:
-                infoApi["web application technology"] = Format.humanize(info["technology"], ", ")
-            else:
-                infoStr += "\nweb application technology: %s" % Format.humanize(info["technology"], ", ")
+            infoStr += "\nweb application technology: %s" % Format.humanize(info["technology"], ", ")
 
-        if conf.api:
-            return infoApi
-        else:
-            return infoStr.lstrip()
+        return infoStr.lstrip()
 
 class Backend(object):
     @staticmethod
@@ -358,9 +368,9 @@ class Backend(object):
             logger.warning(warnMsg)
 
             msg = "sqlmap previously fingerprinted back-end DBMS as "
-            msg += "%s. However now it has been fingerprinted " % kb.dbms
+            msg += "%s. However, now it has been fingerprinted " % kb.dbms
             msg += "as %s. " % dbms
-            msg += "Please, specify which DBMS should be "
+            msg += "Please specify which DBMS is "
             msg += "correct [%s (default)/%s] " % (kb.dbms, dbms)
 
             while True:
@@ -417,10 +427,10 @@ class Backend(object):
 
         # Little precaution, in theory this condition should always be false
         elif kb.os is not None and isinstance(os, six.string_types) and kb.os.lower() != os.lower():
-            msg = "sqlmap previously fingerprinted back-end DBMS "
-            msg += "operating system %s. However now it has " % kb.os
-            msg += "been fingerprinted to be %s. " % os
-            msg += "Please, specify which OS is "
+            msg = "sqlmap previously fingerprinted the back-end DBMS "
+            msg += "operating system as %s. However, now it has " % kb.os
+            msg += "been fingerprinted as %s. " % os
+            msg += "Please specify which OS is "
             msg += "correct [%s (default)/%s] " % (kb.os, os)
 
             while True:
@@ -459,11 +469,11 @@ class Backend(object):
     @staticmethod
     def setArch():
         msg = "what is the back-end database management system architecture?"
-        msg += "\n[1] 32-bit (default)"
-        msg += "\n[2] 64-bit"
+        msg += "\n[1] 32-bit"
+        msg += "\n[2] 64-bit (default)"
 
         while True:
-            choice = readInput(msg, default='1')
+            choice = readInput(msg, default='2')
 
             if hasattr(choice, "isdigit") and choice.isdigit() and int(choice) in (1, 2):
                 kb.arch = 32 if int(choice) == 1 else 64
@@ -519,10 +529,10 @@ class Backend(object):
             dbms = Backend.getDbms()
         elif kb.get("injection") and kb.injection.dbms:
             dbms = unArrayizeValue(kb.injection.dbms)
-        elif Backend.getErrorParsedDBMSes():
-            dbms = unArrayizeValue(Backend.getErrorParsedDBMSes())
         elif conf.get("dbms"):
             dbms = conf.get("dbms")
+        elif Backend.getErrorParsedDBMSes():
+            dbms = unArrayizeValue(Backend.getErrorParsedDBMSes())
 
         return aliasToDbmsEnum(dbms)
 
@@ -564,7 +574,7 @@ class Backend(object):
     @staticmethod
     def isDbms(dbms):
         if not kb.get("testMode") and all((Backend.getDbms(), Backend.getIdentifiedDbms())) and Backend.getDbms() != Backend.getIdentifiedDbms():
-            singleTimeWarnMessage("identified ('%s') and fingerprinted ('%s') DBMSes differ. If you experience problems in enumeration phase please rerun with '--flush-session'" % (Backend.getIdentifiedDbms(), Backend.getDbms()))
+            singleTimeWarnMessage("identified ('%s') and fingerprinted ('%s') DBMSes differ. If you experience problems in the enumeration phase, please rerun with '--flush-session'" % (Backend.getIdentifiedDbms(), Backend.getDbms()))
         return Backend.getIdentifiedDbms() == aliasToDbmsEnum(dbms)
 
     @staticmethod
@@ -620,7 +630,9 @@ def paramToDict(place, parameters=None):
     if place in conf.parameters and not parameters:
         parameters = conf.parameters[place]
 
-    parameters = re.sub(r"&(\w{1,4});", r"%s\g<1>%s" % (PARAMETER_AMP_MARKER, PARAMETER_SEMICOLON_MARKER), parameters)
+    # Note: shield real HTML entities (e.g. &amp; &mdash; &rsquo;) from being split on the '&'/';' delimiter;
+    # match a named entity of any length but only when it is a genuine one, so a plain "&word;" still splits
+    parameters = re.sub(r"&(\w+);", lambda match: "%s%s%s" % (PARAMETER_AMP_MARKER, match.group(1), PARAMETER_SEMICOLON_MARKER) if match.group(1) in HTML_ENTITIES else match.group(0), parameters)
     if place == PLACE.COOKIE:
         splitParams = parameters.split(conf.cookieDel or DEFAULT_COOKIE_DELIMITER)
     else:
@@ -651,22 +663,22 @@ def paramToDict(place, parameters=None):
                         kb.base64Originals[parameter] = oldValue = value
                         value = urldecode(value, convall=True)
                         value = decodeBase64(value, binary=False, encoding=conf.encoding or UNICODE_ENCODING)
-                        parameters = re.sub(r"\b%s(\b|\Z)" % re.escape(oldValue), value, parameters)
+                        parameters = re.sub(r"\b%s(\b|\Z)" % re.escape(oldValue), lambda match: value, parameters)
                     except:
                         errMsg = "parameter '%s' does not contain " % parameter
-                        errMsg += "valid Base64 encoded value ('%s')" % value
+                        errMsg += "a valid Base64-encoded value ('%s')" % value
                         raise SqlmapValueException(errMsg)
 
                 testableParameters[parameter] = value
 
                 if not conf.multipleTargets and not (conf.csrfToken and re.search(conf.csrfToken, parameter, re.I)):
                     _ = urldecode(testableParameters[parameter], convall=True)
-                    if (_.endswith("'") and _.count("'") == 1 or re.search(r'\A9{3,}', _) or re.search(r'\A-\d+\Z', _) or re.search(DUMMY_USER_INJECTION, _)) and not parameter.upper().startswith(GOOGLE_ANALYTICS_COOKIE_PREFIX):
+                    if (_.endswith("'") and _.count("'") == 1 or re.search(r'\A9{3,}(?![\d.])', _) or re.search(r'\A-\d+\Z', _) or re.search(DUMMY_USER_INJECTION, _)) and not re.search(GOOGLE_ANALYTICS_COOKIE_REGEX, parameter):
                         warnMsg = "it appears that you have provided tainted parameter values "
                         warnMsg += "('%s') with most likely leftover " % element
                         warnMsg += "chars/statements from manual SQL injection test(s). "
-                        warnMsg += "Please, always use only valid parameter values "
-                        warnMsg += "so sqlmap could be able to run properly"
+                        warnMsg += "Please always use only valid parameter values "
+                        warnMsg += "so that sqlmap can run properly"
                         logger.warning(warnMsg)
 
                         message = "are you really sure that you want to continue (sqlmap could have problems)? [y/N] "
@@ -675,8 +687,8 @@ def paramToDict(place, parameters=None):
                             raise SqlmapSilentQuitException
                     elif not _:
                         warnMsg = "provided value for parameter '%s' is empty. " % parameter
-                        warnMsg += "Please, always use only valid parameter values "
-                        warnMsg += "so sqlmap could be able to run properly"
+                        warnMsg += "Please always use only valid parameter values "
+                        warnMsg += "so that sqlmap can run properly"
                         logger.warning(warnMsg)
 
                 if place in (PLACE.POST, PLACE.GET):
@@ -705,7 +717,8 @@ def paramToDict(place, parameters=None):
                                                     current[key] = ["%s%s" % (randomInt(), BOUNDED_INJECTION_MARKER)]
                                                 else:
                                                     current[key] = "%s%s" % (value, BOUNDED_INJECTION_MARKER)
-                                                candidates["%s (%s)" % (parameter, key)] = re.sub(r"\b(%s\s*=\s*)%s" % (re.escape(parameter), re.escape(testableParameters[parameter])), r"\g<1>%s" % json.dumps(deserialized, separators=(',', ':') if ", " not in testableParameters[parameter] else None), parameters)
+                                                _serialized = json.dumps(deserialized, separators=(',', ':') if ", " not in testableParameters[parameter] else None)
+                                                candidates["%s (%s)" % (parameter, key)] = re.sub(r"\b(%s\s*=\s*)%s" % (re.escape(parameter), re.escape(testableParameters[parameter])), lambda match: "%s%s" % (match.group(1), _serialized), parameters)
                                                 current[key] = original
                                             elif isinstance(value, (list, tuple, set, dict)):
                                                 if value:
@@ -716,7 +729,7 @@ def paramToDict(place, parameters=None):
                                     for match in re.finditer(r'(\w+)[^\w]*"\s*:[^\w]*\w*%s' % re.escape(CUSTOM_INJECTION_MARK_CHAR), testableParameters[parameter]):
                                         key = match.group(1)
                                         value = testableParameters[parameter].replace(match.group(0), match.group(0).replace(CUSTOM_INJECTION_MARK_CHAR, BOUNDED_INJECTION_MARKER))
-                                        candidates["%s (%s)" % (parameter, key)] = re.sub(r"\b(%s\s*=\s*)%s" % (re.escape(parameter), re.escape(testableParameters[parameter])), r"\g<1>%s" % value, parameters)
+                                        candidates["%s (%s)" % (parameter, key)] = re.sub(r"\b(%s\s*=\s*)%s" % (re.escape(parameter), re.escape(testableParameters[parameter])), lambda match: "%s%s" % (match.group(1), value), parameters)
 
                                 if not candidates:
                                     deserialized = json.loads(testableParameters[parameter])
@@ -740,7 +753,8 @@ def paramToDict(place, parameters=None):
                             message += "has boundaries. Do you want to inject inside? ('%s') [y/N] " % getUnicode(_)
 
                             if readInput(message, default='N', boolean=True):
-                                testableParameters[parameter] = re.sub(r"\b(%s\s*=\s*)%s" % (re.escape(parameter), re.escape(testableParameters[parameter])), (r"\g<1>%s" % re.sub(regex, r"\g<1>%s\g<2>" % BOUNDED_INJECTION_MARKER, testableParameters[parameter].replace("\\", r"\\"))), parameters)
+                                _bounded = re.sub(regex, r"\g<1>%s\g<2>" % BOUNDED_INJECTION_MARKER, testableParameters[parameter])
+                                testableParameters[parameter] = re.sub(r"\b(%s\s*=\s*)%s" % (re.escape(parameter), re.escape(testableParameters[parameter])), lambda match: "%s%s" % (match.group(1), _bounded), parameters)
                             break
 
     if conf.testParameter:
@@ -748,9 +762,9 @@ def paramToDict(place, parameters=None):
             paramStr = ", ".join(test for test in conf.testParameter)
 
             if len(conf.testParameter) > 1:
-                warnMsg = "provided parameters '%s' " % paramStr
-                warnMsg += "are not inside the %s" % place
-                logger.warning(warnMsg)
+                debugMsg = "provided parameters '%s' " % paramStr
+                debugMsg += "are not inside the %s" % place
+                logger.debug(debugMsg)
             else:
                 parameter = conf.testParameter[0]
 
@@ -771,7 +785,7 @@ def paramToDict(place, parameters=None):
             if value and not value.isdigit():
                 for encoding in ("hex", "base64"):
                     try:
-                        decoded = codecs.decode(value, encoding)
+                        decoded = codecs.decode(getBytes(value), encoding)
                         if len(decoded) > MIN_ENCODED_LEN_CHECK and all(_ in getBytes(string.printable) for _ in decoded):
                             warnMsg = "provided parameter '%s' " % parameter
                             warnMsg += "appears to be '%s' encoded" % encoding
@@ -838,7 +852,7 @@ def getManualDirectories():
         choice = readInput(message, default='1')
 
         if choice == '2':
-            message = "please provide a comma separate list of absolute directory paths: "
+            message = "please provide a comma-separated list of absolute directory paths: "
             directories = readInput(message, default="").split(',')
         elif choice == '3':
             message = "what's the list file location?\n"
@@ -956,7 +970,7 @@ def boldifyMessage(message, istty=None):
 
     retVal = message
 
-    if any(_ in message for _ in BOLD_PATTERNS):
+    if re.search(BOLD_PATTERNS_REGEX, message):
         retVal = setColor(message, bold=True, istty=istty)
 
     return retVal
@@ -985,7 +999,7 @@ def setColor(message, color=None, bold=False, level=None, istty=None):
 
             if bold or color:
                 retVal = colored(message, color=color, on_color=None, attrs=("bold",) if bold else None)
-            elif level:
+            elif level and hasattr(LOGGER_HANDLER, "colorize"):
                 try:
                     level = getattr(logging, level, None)
                 except:
@@ -1014,7 +1028,7 @@ def clearColors(message):
 
     retVal = message
 
-    if isinstance(message, str):
+    if isinstance(message, six.string_types):
         retVal = re.sub(r"\x1b\[[\d;]+m", "", message)
 
     return retVal
@@ -1040,6 +1054,7 @@ def dataToStdout(data, forceOutput=False, bold=False, contentType=None, status=C
                 if conf.get("api"):
                     sys.stdout.write(stdoutEncode(clearColors(data)), status, contentType)
                 else:
+                    data = safeterminalencode(data)
                     sys.stdout.write(stdoutEncode(setColor(data, bold=bold) if coloring else clearColors(data)))
             except IOError:
                 pass
@@ -1050,9 +1065,9 @@ def dataToStdout(data, forceOutput=False, bold=False, contentType=None, status=C
                     sys.stdout.flush()
                 except IOError:
                     raise SystemExit
-
-            if multiThreadMode:
-                logging._releaseLock()
+                finally:
+                    if multiThreadMode:                                    # Note: otherwise a failed write would block all other threads
+                        logging._releaseLock()
 
             kb.prependFlag = isinstance(data, six.string_types) and (len(data) == 1 and data not in ('\n', '\r') or len(data) > 2 and data[0] == '\r' and data[-1] != '\n')
 
@@ -1069,10 +1084,15 @@ def dataToTrafficFile(data):
         raise SqlmapSystemException(errMsg)
 
 def dataToDumpFile(dumpFile, data):
+    if getattr(dumpFile, "failed", False):
+        return
+
     try:
         dumpFile.write(data)
-        dumpFile.flush()
+        if data.endswith("\n"):
+            dumpFile.flush()
     except IOError as ex:
+        dumpFile.failed = True
         if "No space left" in getUnicode(ex):
             errMsg = "no space left on output device"
             logger.error(errMsg)
@@ -1140,11 +1160,14 @@ def readInput(message, default=None, checkBatch=True, boolean=False):
 
     if conf.get("answers"):
         if not any(_ in conf.answers for _ in ",="):
-            return conf.answers
+            return conf.answers.strip().upper() == 'Y' if boolean else conf.answers
 
         for item in conf.answers.split(','):
-            question = item.split('=')[0].strip()
-            answer = item.split('=')[1] if len(item.split('=')) > 1 else None
+            if '=' in item:
+                question, answer = item.split('=', 1)
+                question = question.strip()
+            else:
+                question, answer = item.strip(), None
             if answer and question.lower() in message.lower():
                 retVal = getUnicode(answer, UNICODE_ENCODING)
             elif answer is None and retVal:
@@ -1191,7 +1214,7 @@ def readInput(message, default=None, checkBatch=True, boolean=False):
                 retVal = getUnicode(retVal, encoding=getattr(sys.stdin, "encoding", None)) if retVal else retVal
             except:
                 try:
-                    time.sleep(0.05)  # Reference: http://www.gossamer-threads.com/lists/python/python/781893
+                    time.sleep(0.05)  # Reference: https://www.gossamer-threads.com/lists/python/python/781893
                 except:
                     pass
                 finally:
@@ -1407,7 +1430,7 @@ def parseJson(content):
     """
     This function parses POST_HINT.JSON and POST_HINT.JSON_LIKE content
 
-    >>> parseJson("{'id':1}")["id"] == 1
+    >>> parseJson("{'id':1, 'foo':[2,3,4]}")["id"] == 1
     True
     >>> parseJson('{"id":1}')["id"] == 1
     True
@@ -1425,15 +1448,56 @@ def parseJson(content):
         if quote == '"':
             retVal = json.loads(content)
         elif quote == "'":
-            content = content.replace('"', '\\"')
-            content = content.replace("\\'", BOUNDARY_BACKSLASH_MARKER)
-            content = content.replace("'", '"')
-            content = content.replace(BOUNDARY_BACKSLASH_MARKER, "'")
+            def _(match):
+                return '"%s"' % match.group(1).replace('"', '\\"')
+
+            content = re.sub(r"'((?:[^'\\]|\\.)*)'", _, content)
             retVal = json.loads(content)
     except:
         pass
 
     return retVal
+
+def jsonMinimize(content):
+    """
+    Returns an order-independent canonical "leaf-path" projection of a JSON document, used for
+    structure-aware response comparison (so key reordering / whitespace / number formatting do
+    not perturb the comparison ratio, while a changed value or array length does). Returns None
+    (and only None) when content is not parseable JSON, so callers can fall back to text comparison
+
+    >>> jsonMinimize('{"b": 2, "a": 1}') == jsonMinimize('{"a":1,  "b":2}')
+    True
+    >>> jsonMinimize('{"a": {"b": 1}}') == '.a.b=1'
+    True
+    >>> jsonMinimize('not json') is None
+    True
+    >>> jsonMinimize('{}') == ''
+    True
+    """
+
+    lines = []
+
+    def _walk(obj, path):
+        if isinstance(obj, dict):
+            for key in sorted(obj):                                # sorted keys -> key-order/whitespace immune
+                _walk(obj[key], "%s.%s" % (path, key))
+        elif isinstance(obj, (list, tuple)):
+            lines.append("%s.__len__=%d" % (path, len(obj)))       # length change always registers
+            for index in xrange(len(obj)):                         # index kept -> order-sensitive (correct for result sets)
+                _walk(obj[index], "%s[%d]" % (path, index))
+        else:
+            lines.append("%s=%s" % (path, obj))                    # scalar values kept (boolean detection flips values)
+
+    # Note: both json.loads() and the _walk() recursion can hit RecursionError (RuntimeError on
+    # Python 2) on JSON nested past the interpreter limit; treat that as "not usable" and return
+    # None so callers fall back to text comparison, rather than crashing the comparison thread
+    try:
+        data = json.loads(content)
+        _walk(data, "")
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+    return "\n".join(sorted(lines))
 
 def parsePasswordHash(password):
     """
@@ -1457,10 +1521,13 @@ def parsePasswordHash(password):
         retVal = "%s\n" % password
         retVal += "%sheader: %s\n" % (blank, password[:6])
         retVal += "%ssalt: %s\n" % (blank, password[6:14])
-        retVal += "%smixedcase: %s\n" % (blank, password[14:54])
 
-        if password[54:]:
-            retVal += "%suppercase: %s" % (blank, password[54:])
+        if password.startswith("0x0200"):
+            retVal += "%shash: %s\n" % (blank, password[14:])
+        else:
+            retVal += "%smixedcase: %s\n" % (blank, password[14:54])
+            if password[54:]:
+                retVal += "%suppercase: %s" % (blank, password[54:])
 
     return retVal
 
@@ -1470,17 +1537,32 @@ def cleanQuery(query):
 
     >>> cleanQuery("select id from users")
     'SELECT id FROM users'
+    >>> cleanQuery("select a from selected where b='from'")
+    "SELECT a FROM selected WHERE b='from'"
+    >>> cleanQuery("select `from` from `update`")
+    'SELECT `from` FROM `update`'
+    >>> cleanQuery("select [from] from dbo.[update]")
+    'SELECT [from] FROM dbo.[update]'
     """
 
     retVal = query
+    queryLower = query.lower()
 
     for sqlStatements in SQL_STATEMENTS.values():
         for sqlStatement in sqlStatements:
             candidate = sqlStatement.replace("(", "").replace(")", "").strip()
-            queryMatch = re.search(r"(?i)\b(%s)\b" % candidate, query)
 
-            if queryMatch and "sys_exec" not in query:
-                retVal = retVal.replace(queryMatch.group(1), candidate.upper())
+            # OPTIMIZATION: Skip expensive regex compilation/search if the keyword
+            # isn't even present in the string. This makes the function O(K) instead of O(N*K)
+            # for the expensive regex part (where K is num keywords).
+            if not candidate or candidate.lower() not in queryLower:
+                continue
+
+            if "sys_exec" not in query:
+                # NOTE: the leading branch consumes whole quoted parts (hence keeping keyword-alike data
+                # and case sensitive quoted identifiers intact), while the keyword itself is switched only
+                # at word boundaries (e.g. 'selected' must not turn into 'SELECTed')
+                retVal = re.sub(r"(?i)('[^']*'|\"[^\"]*\"|`[^`]*`|\[[^\[\]()]*\])|\b%s\b" % candidate, lambda match: match.group(1) or candidate.upper(), retVal)
 
     return retVal
 
@@ -1510,6 +1592,7 @@ def setPaths(rootPath):
     paths.SQLMAP_SETTINGS_PATH = os.path.join(paths.SQLMAP_ROOT_PATH, "lib", "core", "settings.py")
     paths.SQLMAP_TAMPER_PATH = os.path.join(paths.SQLMAP_ROOT_PATH, "tamper")
 
+    paths.SQLMAP_GUI_PATH = os.path.join(paths.SQLMAP_DATA_PATH, "gui")
     paths.SQLMAP_PROCS_PATH = os.path.join(paths.SQLMAP_DATA_PATH, "procs")
     paths.SQLMAP_SHELL_PATH = os.path.join(paths.SQLMAP_DATA_PATH, "shell")
     paths.SQLMAP_TXT_PATH = os.path.join(paths.SQLMAP_DATA_PATH, "txt")
@@ -1519,15 +1602,16 @@ def setPaths(rootPath):
     paths.SQLMAP_XML_PAYLOADS_PATH = os.path.join(paths.SQLMAP_XML_PATH, "payloads")
 
     # sqlmap files
+    paths.CATALOG_IDENTIFIERS = os.path.join(paths.SQLMAP_TXT_PATH, "catalog-identifiers.tx_")
     paths.COMMON_COLUMNS = os.path.join(paths.SQLMAP_TXT_PATH, "common-columns.txt")
     paths.COMMON_FILES = os.path.join(paths.SQLMAP_TXT_PATH, "common-files.txt")
     paths.COMMON_TABLES = os.path.join(paths.SQLMAP_TXT_PATH, "common-tables.txt")
-    paths.COMMON_OUTPUTS = os.path.join(paths.SQLMAP_TXT_PATH, 'common-outputs.txt')
-    paths.DIGEST_FILE = os.path.join(paths.SQLMAP_TXT_PATH, "sha256sums.txt")
+    paths.COMMON_PARAMETERS = os.path.join(paths.SQLMAP_TXT_PATH, "common-params.txt")
     paths.SQL_KEYWORDS = os.path.join(paths.SQLMAP_TXT_PATH, "keywords.txt")
     paths.SMALL_DICT = os.path.join(paths.SQLMAP_TXT_PATH, "smalldict.txt")
     paths.USER_AGENTS = os.path.join(paths.SQLMAP_TXT_PATH, "user-agents.txt")
     paths.WORDLIST = os.path.join(paths.SQLMAP_TXT_PATH, "wordlist.tx_")
+    paths.BROTLI_DICTIONARY = os.path.join(paths.SQLMAP_TXT_PATH, "brotli-dictionary.tx_")
     paths.ERRORS_XML = os.path.join(paths.SQLMAP_XML_PATH, "errors.xml")
     paths.BOUNDARIES_XML = os.path.join(paths.SQLMAP_XML_PATH, "boundaries.xml")
     paths.QUERIES_XML = os.path.join(paths.SQLMAP_XML_PATH, "queries.xml")
@@ -1553,14 +1637,12 @@ def setPaths(rootPath):
         paths.SQLMAP_HOME_PATH = os.path.join(os.path.expandvars(os.path.expanduser("~")), ".sqlmap")
 
         if not os.path.isdir(paths.SQLMAP_HOME_PATH):
-            if "XDG_DATA_HOME" in os.environ:
+            if os.path.isabs(os.environ.get("XDG_DATA_HOME", "")):  # Note: empty and relative values have to be ignored (Reference: https://specifications.freedesktop.org/basedir-spec/latest/)
                 paths.SQLMAP_HOME_PATH = os.path.join(os.environ["XDG_DATA_HOME"], "sqlmap")
             else:
                 paths.SQLMAP_HOME_PATH = os.path.join(os.path.expandvars(os.path.expanduser("~")), ".local", "share", "sqlmap")
 
     paths.SQLMAP_OUTPUT_PATH = getUnicode(paths.get("SQLMAP_OUTPUT_PATH", os.path.join(paths.SQLMAP_HOME_PATH, "output")), encoding=sys.getfilesystemencoding() or UNICODE_ENCODING)
-    paths.SQLMAP_DUMP_PATH = os.path.join(paths.SQLMAP_OUTPUT_PATH, "%s", "dump")
-    paths.SQLMAP_FILES_PATH = os.path.join(paths.SQLMAP_OUTPUT_PATH, "%s", "files")
 
     # History files
     paths.SQLMAP_HISTORY_PATH = getUnicode(os.path.join(paths.SQLMAP_HOME_PATH, "history"), encoding=sys.getfilesystemencoding() or UNICODE_ENCODING)
@@ -1575,7 +1657,7 @@ def weAreFrozen():
     Returns whether we are frozen via py2exe.
     This will affect how we find out where we are located.
 
-    # Reference: http://www.py2exe.org/index.cgi/WhereAmI
+    # Reference: https://www.py2exe.org/index.cgi/WhereAmI
     """
 
     return hasattr(sys, "frozen")
@@ -1584,6 +1666,7 @@ def parseTargetDirect():
     """
     Parse target dbms and set some attributes into the configuration singleton
 
+    >>> pushValue(conf.dbms)
     >>> pushValue(conf.direct)
     >>> conf.direct = "mysql://root:testpass@127.0.0.1:3306/testdb"
     >>> parseTargetDirect()
@@ -1598,6 +1681,7 @@ def parseTargetDirect():
     >>> conf.hostname
     '127.0.0.1'
     >>> conf.direct = popValue()
+    >>> conf.dbms = popValue()
     """
 
     if not conf.direct:
@@ -1609,15 +1693,19 @@ def parseTargetDirect():
     for dbms in SUPPORTED_DBMS:
         details = re.search(r"^(?P<dbms>%s)://(?P<credentials>(?P<user>.*?)\:(?P<pass>.*)\@)?(?P<remote>(?P<hostname>[\w.-]+?)\:(?P<port>[\d]+)\/)?(?P<db>[\w\d\ \:\.\_~\-\/\\]*)$" % dbms, conf.direct, re.I)
 
+        # Note: database file path of a file-based DBMS (e.g. SQLite) can contain (almost) any character (e.g. '/tmp/my dir (old)/t.db')
+        if not details and dbms in DBMS_DICT[DBMS.SQLITE][0] + DBMS_DICT[DBMS.ACCESS][0]:
+            details = re.search(r"^(?P<dbms>%s)://(?P<db>.+)$" % re.escape(dbms), conf.direct, re.I)
+
         if details:
             conf.dbms = details.group("dbms")
 
-            if details.group("credentials"):
+            if details.groupdict().get("credentials"):
                 conf.dbmsUser = details.group("user").strip("'\"")
                 conf.dbmsPass = details.group("pass").strip("'\"")
             else:
                 if conf.dbmsCred:
-                    conf.dbmsUser, conf.dbmsPass = conf.dbmsCred.split(':')
+                    conf.dbmsUser, conf.dbmsPass = conf.dbmsCred.split(':', 1)
                 else:
                     conf.dbmsUser = ""
                     conf.dbmsPass = ""
@@ -1625,7 +1713,7 @@ def parseTargetDirect():
             if not conf.dbmsPass:
                 conf.dbmsPass = None
 
-            if details.group("remote"):
+            if details.groupdict().get("remote"):
                 remote = True
                 conf.hostname = details.group("hostname").strip()
                 conf.port = int(details.group("port"))
@@ -1642,7 +1730,7 @@ def parseTargetDirect():
         return
 
     if not details:
-        errMsg = "invalid target details, valid syntax is for instance "
+        errMsg = "invalid target details. Valid syntax is, for instance, "
         errMsg += "'mysql://USER:PASSWORD@DBMS_IP:DBMS_PORT/DATABASE_NAME' "
         errMsg += "or 'access://DATABASE_FILEPATH'"
         raise SqlmapSyntaxException(errMsg)
@@ -1652,7 +1740,7 @@ def parseTargetDirect():
             try:
                 conf.dbms = dbmsName
 
-                if dbmsName in (DBMS.ACCESS, DBMS.SQLITE, DBMS.FIREBIRD):
+                if dbmsName in (DBMS.ACCESS, DBMS.SQLITE):
                     if remote:
                         warnMsg = "direct connection over the network for "
                         warnMsg += "%s DBMS is not supported" % dbmsName
@@ -1681,28 +1769,29 @@ def parseTargetDirect():
                 elif dbmsName == DBMS.PGSQL:
                     __import__("psycopg2")
                 elif dbmsName == DBMS.ORACLE:
-                    __import__("cx_Oracle")
-
-                    # Reference: http://itsiti.com/ora-28009-connection-sys-sysdba-sysoper
-                    if (conf.dbmsUser or "").upper() == "SYS":
-                        conf.direct = "%s?mode=SYSDBA" % conf.direct
+                    __import__("oracledb")
                 elif dbmsName == DBMS.SQLITE:
                     __import__("sqlite3")
                 elif dbmsName == DBMS.ACCESS:
                     __import__("pyodbc")
                 elif dbmsName == DBMS.FIREBIRD:
-                    __import__("kinterbasdb")
+                    __import__("firebirdsql")
             except (SqlmapSyntaxException, SqlmapMissingDependence):
                 raise
             except:
+                from lib.utils.sqlalchemy import getSqlalchemy
+                _sqlalchemy = getSqlalchemy()
+
                 if _sqlalchemy and data[3] and any(_ in _sqlalchemy.dialects.__all__ for _ in (data[3], data[3].split('+')[0])):
+                    pass
+                elif dbmsName in DBWIRE_MODULES:  # our dependency-free pure-python 'dbwire' client covers this DBMS
                     pass
                 else:
                     errMsg = "sqlmap requires '%s' third-party library " % data[1]
                     errMsg += "in order to directly connect to the DBMS "
                     errMsg += "'%s'. You can download it from '%s'" % (dbmsName, data[2])
-                    errMsg += ". Alternative is to use a package 'python-sqlalchemy' "
-                    errMsg += "with support for dialect '%s' installed" % data[3]
+                    errMsg += ". An alternative is to install the package 'python-sqlalchemy' "
+                    errMsg += "with support for dialect '%s'" % data[3]
                     raise SqlmapMissingDependence(errMsg)
 
 def parseTargetUrl():
@@ -1746,7 +1835,17 @@ def parseTargetUrl():
         errMsg += "in the hostname part"
         raise SqlmapGenericException(errMsg)
 
-    hostnamePort = urlSplit.netloc.split(":") if not re.search(r"\[.+\]", urlSplit.netloc) else filterNone((re.search(r"\[.+\]", urlSplit.netloc).group(0), re.search(r"\](:(?P<port>\d+))?", urlSplit.netloc).group("port")))
+    netloc = urlSplit.netloc
+
+    # Note: strip any URL userinfo ('user:pass@') so it is not mistaken for host:port (as the proxy
+    # parser already does). Credentials embedded in the URL are NOT applied - '--auth-cred' is the
+    # supported way to pass HTTP authentication - so warn rather than silently dropping them.
+    if '@' in netloc:
+        if not any((conf.get("authType"), conf.get("authCred"), conf.get("authFile"))):
+            singleTimeWarnMessage("credentials in the target URL are ignored. Use '--auth-cred' for HTTP authentication")
+        netloc = netloc.rsplit('@', 1)[-1]
+
+    hostnamePort = netloc.split(":") if not re.search(r"\[.+\]", netloc) else re.split(r"(?<=\]):", netloc, maxsplit=1)
 
     conf.scheme = (urlSplit.scheme.strip().lower() or "http")
     conf.path = urlSplit.path.strip()
@@ -1770,12 +1869,14 @@ def parseTargetUrl():
         errMsg = "invalid target URL ('%s')" % originalUrl
         raise SqlmapSyntaxException(errMsg)
 
-    if len(hostnamePort) == 2:
-        try:
-            conf.port = int(hostnamePort[1])
-        except:
-            errMsg = "invalid target URL"
-            raise SqlmapSyntaxException(errMsg)
+    if len(hostnamePort) > 2 or len(hostnamePort) == 2 and not re.search(r"\A[0-9]+\Z", hostnamePort[1]):  # Note: strictly ASCII digits (e.g. not 'host:80:8080', ':+80' or non-ASCII digits)
+        if hostnamePort[1]:
+            errMsg = "invalid target URL port ('%s')" % originalUrl
+        else:  # Note: mistyped scheme ends here too (e.g. 'htp://www.site.com' or 'http:/www.site.com')
+            errMsg = "invalid target URL ('%s'). Valid form is, for instance, 'http://www.site.com/vuln.php?id=1'" % originalUrl
+        raise SqlmapSyntaxException(errMsg)
+    elif len(hostnamePort) == 2:
+        conf.port = int(hostnamePort[1])
     elif conf.scheme in ("https", "wss"):
         conf.port = 443
     else:
@@ -1785,14 +1886,15 @@ def parseTargetUrl():
         errMsg = "invalid target URL port (%d)" % conf.port
         raise SqlmapSyntaxException(errMsg)
 
-    conf.url = getUnicode("%s://%s%s%s" % (conf.scheme, ("[%s]" % conf.hostname) if conf.ipv6 else conf.hostname, (":%d" % conf.port) if not (conf.port == 80 and conf.scheme == "http" or conf.port == 443 and conf.scheme == "https") else "", conf.path))
+    defaultPort = conf.port == 80 and conf.scheme in ("http", "ws") or conf.port == 443 and conf.scheme in ("https", "wss")
+    conf.url = getUnicode("%s://%s%s%s" % (conf.scheme, ("[%s]" % conf.hostname) if conf.ipv6 else conf.hostname, (":%d" % conf.port) if not defaultPort else "", conf.path))
     conf.url = conf.url.replace(URI_QUESTION_MARKER, '?')
 
     if urlSplit.query:
         if '=' not in urlSplit.query:
             conf.url = "%s?%s" % (conf.url, getUnicode(urlSplit.query))
         else:
-            conf.parameters[PLACE.GET] = urldecode(urlSplit.query, spaceplus=not conf.base64Parameter) if urlSplit.query and urlencode(DEFAULT_GET_POST_DELIMITER, None) not in urlSplit.query else urlSplit.query
+            conf.parameters[PLACE.GET] = urldecode(urlSplit.query, spaceplus=not conf.base64Parameter) if urlSplit.query and urlencode(DEFAULT_GET_POST_DELIMITER, None) not in urlSplit.query else (urlSplit.query if conf.base64Parameter else urlSplit.query.replace('+', "%20"))
 
     if (intersect(REFERER_ALIASES, conf.testParameter, True) or conf.level >= 3) and not any(_[0].upper() == HTTP_HEADER.REFERER.upper() for _ in conf.httpHeaders):
         debugMsg = "setting the HTTP Referer header to the target URL"
@@ -1824,12 +1926,83 @@ def escapeJsonValue(value):
     retVal = ""
 
     for char in value:
-        if char < ' ' or char == '"':
+        if char < ' ' or char in ('"', '\\'):  # Note: backslash must be escaped too, otherwise a '\' in the value corrupts the surrounding JSON string
             retVal += json.dumps(char)[1:-1]
         else:
             retVal += char
 
     return retVal
+
+def xmlValueStart(prefix):
+    """
+    Returns the start offset of the XML text/attribute value that ends at the end of the given prefix
+    (e.g. the request body cut at the injection mark). Quotes or '>' inside of the value are data and
+    must not truncate it
+
+    >>> prefix = "<!-- it's --><n>O'Brien"
+    >>> prefix[xmlValueStart(prefix):] == "O'Brien"
+    True
+    """
+
+    retVal = 0
+    markup = r"(?s)<!--.*?-->|<!\[CDATA\[.*?\]\]>|<(?!!--|!\[CDATA\[)(?:[^<>\"']|\"[^\"]*\"|'[^']*')*>"
+
+    for match in re.finditer(markup, prefix):
+        retVal = match.end()
+
+    match = re.search(r"(?s)<!\[CDATA\[|<[^<>\"']*(?:(?:\"[^\"]*\"|'[^']*')[^<>\"']*)*([\"']|\Z)", prefix[retVal:])      # Note: value inside of an unfinished CDATA section or tag
+    return retVal + match.end() if match else retVal
+
+def jsonValueParts(prefix, jsonLike=False):
+    """
+    Splits the JSON value ending at the end of the given prefix (e.g. the request body cut at the injection
+    mark), returning (raw, decoded, bare) where 'bare' denotes a value outside of a string (e.g. a number,
+    boolean or null)
+
+    >>> jsonValueParts('{"id":1.5') == ("1.5", "1.5", True)
+    True
+    >>> jsonValueParts('{"name":"a","id":"foo') == ("foo", "foo", False)
+    True
+    """
+
+    start = None
+    for match in re.finditer(r"(?s)([\"'])(?:(?!\1)[^\\]|\\(?:.|\Z))*(\1|\Z)", prefix):
+        start = match.end(1) if not match.group(2) else None
+
+    if start is None:
+        raw = extractRegexResult(r"(?P<result>[^\s\[\]{},:]*)\Z", prefix) or ""
+        return raw, raw, True
+
+    raw = decoded = prefix[start:]
+    if prefix[start - 1] == '"' and not jsonLike and '\\' in raw:
+        try:
+            decoded = json.loads('"%s"' % raw)
+        except ValueError:
+            pass
+
+    return raw, decoded, False
+
+def escapePostHintValue(value):
+    """
+    Escapes a value injected into a custom POST body of the detected (kb.postHint) syntax
+
+    >>> kb.postHint = POST_HINT.XML; escapePostHintValue("<a&#65;>") == "&lt;a&#65;&gt;"; kb.postHint = None
+    True
+    """
+
+    if kb.postHint in (POST_HINT.SOAP, POST_HINT.XML) and not conf.skipXmlEncode:
+        # chars > and < (etc.) have to be replaced with their HTML encoded counterparts
+        value = value.replace("&#", SAFE_HEX_MARKER)
+        value = value.replace('&', "&amp;").replace('>', "&gt;").replace('<', "&lt;").replace('"', "&quot;").replace("'", "&apos;")  # Reference: https://stackoverflow.com/a/1091953
+        value = value.replace(SAFE_HEX_MARKER, "&#")
+    elif kb.postHint in (POST_HINT.JSON, POST_HINT.GRPC_WEB):
+        value = escapeJsonValue(value)
+    elif kb.postHint == POST_HINT.JSON_LIKE:
+        value = value.replace("'", REPLACEMENT_MARKER).replace('"', "'").replace(REPLACEMENT_MARKER, '"')
+        value = escapeJsonValue(value)
+        value = value.replace("'", REPLACEMENT_MARKER).replace('"', "'").replace(REPLACEMENT_MARKER, '"')
+
+    return value
 
 def expandAsteriskForColumns(expression):
     """
@@ -1838,23 +2011,27 @@ def expandAsteriskForColumns(expression):
     the SQL query string (expression)
     """
 
-    match = re.search(r"(?i)\ASELECT(\s+TOP\s+[\d]+)?\s+\*\s+FROM\s+(([`'\"][^`'\"]+[`'\"]|[\w.]+)+)(\s|\Z)", expression)
+    # Note: the table-reference group consumes one char / quoted-chunk per repetition ([\w.] not
+    # [\w.]+) to avoid catastrophic backtracking on a 'SELECT * FROM <long.dotted.name>(' input
+    match = re.search(r"(?i)\ASELECT(\s+TOP\s+[\d]+)?\s+\*\s+FROM\s+(([`'\"][^`'\"]+[`'\"]|\[[^\[\]]+\]|[\w.])+)(\s|\Z)", expression)
 
     if match:
         infoMsg = "you did not provide the fields in your query. "
         infoMsg += "sqlmap will retrieve the column names itself"
         logger.info(infoMsg)
 
-        _ = match.group(2).replace("..", '.').replace(".dbo.", '.')
-        db, conf.tbl = _.split('.', 1) if '.' in _ else (None, _)
+        _ = match.group(2)
+        if Backend.getIdentifiedDbms() in (DBMS.PGSQL, DBMS.MONETDB, DBMS.CRATEDB):     # Note: unquoted names are being folded to lowercase there
+            _ = re.sub(r"\"[^\"]*\"|\w+", lambda match: match.group(0) if match.group(0)[0] == '"' else match.group(0).lower(), _)
 
-        if db is None:
-            if expression != conf.sqlQuery:
-                conf.db = db
-            elif conf.db:
-                expression = re.sub(r"([^\w])%s" % re.escape(conf.tbl), r"\g<1>%s.%s" % (conf.db, conf.tbl), expression)
+        _ = foldIdentificatorCase(_).replace("..", '.').replace(".dbo.", '.')
+        if Backend.getIdentifiedDbms() in (DBMS.MSSQL, DBMS.SYBASE):
+            _ = re.sub(r"(?i)\A%s\." % DEFAULT_MSSQL_SCHEMA, "", _)
+            schema = re.search(r"\A[^.]+\.[^.]+\Z", match.group(2)) is not None      # Note: databases come with a schema (cf. qualifyTables())
         else:
-            conf.db = db
+            schema = False
+
+        conf.db, conf.tbl = _.split('.', 1) if '.' in _ and not schema else (None, _)
 
         conf.db = safeSQLIdentificatorNaming(conf.db)
         conf.tbl = safeSQLIdentificatorNaming(conf.tbl, True)
@@ -1868,7 +2045,7 @@ def expandAsteriskForColumns(expression):
             expression = expression.replace('*', columnsStr, 1)
 
             infoMsg = "the query with expanded column name(s) is: "
-            infoMsg += "%s" % expression
+            infoMsg += "%s" % decodeIdentificator(expression)
             logger.info(infoMsg)
 
     return expression
@@ -1888,19 +2065,21 @@ def getLimitRange(count, plusOne=False):
 
     if kb.dumpTable:
         if conf.limitStart and conf.limitStop and conf.limitStart > conf.limitStop:
-            limitStop = conf.limitStart
+            limitStop = min(conf.limitStart, count)  # a '--start' beyond the table must not request out-of-range offsets (phantom rows)
             limitStart = conf.limitStop
             reverse = True
         else:
             if isinstance(conf.limitStop, int) and conf.limitStop > 0 and conf.limitStop < limitStop:
                 limitStop = conf.limitStop
 
-            if isinstance(conf.limitStart, int) and conf.limitStart > 0 and conf.limitStart <= limitStop:
+            # NOTE: no '<= limitStop' gate - a '--start' past the row count must yield an EMPTY range
+            # (correctly skipping past every row), not silently fall back to dumping the whole table
+            if isinstance(conf.limitStart, int) and conf.limitStart > 0:
                 limitStart = conf.limitStart
 
     retVal = xrange(limitStart, limitStop + 1) if plusOne else xrange(limitStart - 1, limitStop)
 
-    if reverse:
+    if reverse and len(retVal):  # len() guard: a clamped out-of-range '--start' can leave the range empty
         retVal = xrange(retVal[-1], retVal[0] - 1, -1)
 
     return retVal
@@ -1931,7 +2110,10 @@ def parseUnionPage(page):
                 entry = entry.split(kb.chars.start)[-1]
 
             if kb.unionDuplicates:
-                key = entry.lower()
+                # Note: de-dup on the EXACT entry, not entry.lower() - the doubled emission repeats each
+                # row verbatim, so case-folding here would silently drop genuinely case-distinct rows
+                # (e.g. 'Admin' vs 'admin'). Force-uppercased pages are already lower-cased before parsing.
+                key = entry
                 if key not in keys:
                     keys.add(key)
                 else:
@@ -1963,10 +2145,21 @@ def parseFilePaths(page):
     """
 
     if page:
+        found = []
+
         for regex in FILE_PATH_REGEXES:
+            if found:
+                if not re.search(regex, page):  # Note: avoiding (slow) removal of (lots of) already found paths when there is nothing left to be found
+                    continue
+
+                for absFilePath in found:
+                    page = page.replace(absFilePath, "")
+
+                found = []
+
             for match in re.finditer(regex, page):
                 absFilePath = match.group("result").strip()
-                page = page.replace(absFilePath, "")
+                found.append(absFilePath)
 
                 if isWindowsDriveLetterPath(absFilePath):
                     absFilePath = posixToNtSlashes(absFilePath)
@@ -1985,11 +2178,15 @@ def getLocalIP():
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.connect((conf.hostname, conf.port))
         retVal, _ = s.getsockname()
-        s.close()
     except:
         debugMsg = "there was an error in opening socket "
         debugMsg += "connection toward '%s'" % conf.hostname
         logger.debug(debugMsg)
+    finally:
+        try:
+            s.close()
+        except socket.error:
+            pass
 
     return retVal
 
@@ -2019,7 +2216,7 @@ def getFileType(filePath):
     """
     Returns "magic" file type for given file path
 
-    >>> getFileType(__file__)
+    >>> getFileType(paths.SQL_KEYWORDS)
     'text'
     >>> getFileType(sys.executable)
     'binary'
@@ -2033,7 +2230,9 @@ def getFileType(filePath):
         desc = getText(desc)
 
     if desc == getText(magic.MAGIC_UNKNOWN_FILETYPE):
-        content = openFile(filePath, "rb", encoding=None).read()
+        _ = openFile(filePath, "rb", encoding=None)
+        content = _.read()
+        _.close()
 
         try:
             content.decode()
@@ -2065,7 +2264,7 @@ def getCharset(charsetType=None):
 
     # Digits
     elif charsetType == CHARSET_TYPE.DIGITS:
-        asciiTbl.extend((0, 9))
+        asciiTbl.extend(xrange(0, 10))
         asciiTbl.extend(xrange(47, 58))
 
     # Hexadecimal
@@ -2143,7 +2342,7 @@ def safeFilepathEncode(filepath):
 
 def safeExpandUser(filepath):
     """
-    Patch for a Python Issue18171 (http://bugs.python.org/issue18171)
+    Patch for a Python Issue18171 (https://bugs.python.org/issue18171)
 
     >>> os.path.basename(__file__) in safeExpandUser(__file__)
     True
@@ -2168,6 +2367,8 @@ def safeStringFormat(format_, params):
     'SELECT foo FROM bar LIMIT 1'
     >>> safeStringFormat("SELECT foo FROM %s WHERE name LIKE '%susan%' LIMIT %d", ('bar', '1'))
     "SELECT foo FROM bar WHERE name LIKE '%susan%' LIMIT 1"
+    >>> safeStringFormat('x %s y %s', ('a %s',))
+    'x a %s y a %s'
     """
 
     if format_.count(PAYLOAD_DELIMITER) == 2:
@@ -2206,22 +2407,47 @@ def safeStringFormat(format_, params):
             while True:
                 match = re.search(r"(\A|[^A-Za-z0-9])(%s)([^A-Za-z0-9]|\Z)", retVal)
                 if match:
-                    if count >= len(params):
-                        warnMsg = "wrong number of parameters during string formatting. "
-                        warnMsg += "Please report by e-mail content \"%r | %r | %r\" to '%s'" % (format_, params, retVal, DEV_EMAIL_ADDRESS)
-                        raise SqlmapValueException(warnMsg)
-                    else:
-                        try:
-                            retVal = re.sub(r"(\A|[^A-Za-z0-9])(%s)([^A-Za-z0-9]|\Z)", r"\g<1>%s\g<3>" % params[count], retVal, 1)
-                        except re.error:
-                            retVal = retVal.replace(match.group(0), match.group(0) % params[count], 1)
-                        count += 1
+                    _ = getUnicode(params[count % len(params)]).replace('%', PARAMETER_PERCENTAGE_MARKER)  # Note: escaped as above (otherwise an inserted '%s' would be matched again, ad infinitum)
+                    try:
+                        retVal = re.sub(r"(\A|[^A-Za-z0-9])(%s)([^A-Za-z0-9]|\Z)", r"\g<1>%s\g<3>" % _.replace('\\', r'\\'), retVal, count=1)
+                    except re.error:
+                        retVal = retVal.replace(match.group(0), match.group(0) % _, 1)
+                    count += 1
                 else:
                     break
+
+            if count > len(params) and count % len(params):
+                warnMsg = "wrong number of parameters during string formatting. "
+                warnMsg += "Please e-mail the content \"%r | %r | %r\" to '%s'" % (format_, params, retVal, DEV_EMAIL_ADDRESS)
+                raise SqlmapValueException(warnMsg)
 
     retVal = getText(retVal).replace(PARAMETER_PERCENTAGE_MARKER, '%')
 
     return retVal
+
+def _removeMarkup(page, replacement, onlyText=False):
+    """
+    Replaces scripts, styles and comments (and tags in case of onlyText) inside the given page
+
+    >>> _removeMarkup("a<script>b</script>c<!-- d -->e<b>f", ' ') == "a c e<b>f"
+    True
+    >>> _removeMarkup("a<script>b</script>c<!-- d<b>e", ' ', onlyText=True) == "a c e"
+    True
+    """
+
+    # Note: openers without a closer are skipped, as searching for it (from each one of them) takes quadratic time
+    index = page.rfind('>') + 1
+    head, tail = page[:index], page[index:]
+
+    for opener, closer in (("script", "</script>"), ("!--", "-->"), ("style", "</style>")):
+        last = 0
+        for match in re.finditer(r"(?i)%s" % closer, head):
+            last = match.start()
+        head = head[:last] + re.sub(r"(?i)<(?=%s)" % opener, "<\0", head[last:])
+
+    head = re.sub(r"(?si)<script.+?</script>|<!--.+?-->|<style.+?</style>%s" % (r"|<[^>]+>|\t|\n|\r" if onlyText else ""), replacement, head).replace("<\0", "<")
+
+    return head + (re.sub(r"[\t\n\r]", replacement, tail) if onlyText else tail)
 
 def getFilteredPageContent(page, onlyText=True, split=" "):
     """
@@ -2236,7 +2462,7 @@ def getFilteredPageContent(page, onlyText=True, split=" "):
 
     # only if the page's charset has been successfully identified
     if isinstance(page, six.text_type):
-        retVal = re.sub(r"(?si)<script.+?</script>|<!--.+?-->|<style.+?</style>%s" % (r"|<[^>]+>|\t|\n|\r" if onlyText else ""), split, page)
+        retVal = _removeMarkup(page, split, onlyText)
         retVal = re.sub(r"%s{2,}" % split, split, retVal)
         retVal = htmlUnescape(retVal.strip().strip(split))
 
@@ -2275,9 +2501,14 @@ def showStaticWords(firstPage, secondPage, minLength=3):
     infoMsg = "static words: "
 
     if firstPage and secondPage:
-        match = SequenceMatcher(None, firstPage, secondPage).find_longest_match(0, len(firstPage), 0, len(secondPage))
-        commonText = firstPage[match[0]:match[0] + match[2]]
-        commonWords = getPageWordSet(commonText)
+        try:
+            match = SequenceMatcher(None, firstPage, secondPage).find_longest_match(0, len(firstPage), 0, len(secondPage))
+            commonText = firstPage[match[0]:match[0] + match[2]]
+            commonWords = getPageWordSet(commonText)
+        except (MemoryError, TypeError, SystemError, ValueError, AttributeError):
+            # difflib can fail on pathological input / interpreter-level hiccups; skip
+            # the static-word hint rather than abort (see findDynamicContent / comparison.py)
+            commonWords = None
     else:
         commonWords = None
 
@@ -2365,7 +2596,7 @@ def getConsoleWidth(default=80):
         except (OSError, MemoryError):
             pass
 
-    if width is None:
+    if width is None and IS_TTY:  # curses.initscr() would otherwise spill terminal escape codes into piped output
         try:
             import curses
 
@@ -2377,22 +2608,58 @@ def getConsoleWidth(default=80):
 
     return width or default
 
-def shellExec(cmd):
+def shellExec(cmd, timeout=None, env=None):
     """
-    Executes arbitrary shell command
+    Executes arbitrary shell command, optionally bounded by 'timeout' seconds - killing (and
+    flagging) a hung child instead of blocking forever, as callers otherwise have no other
+    watchdog around this call (e.g. --vuln-test runs one such call per entry, unattended)
 
     >>> shellExec('echo 1').strip() == '1'
     True
     """
 
     retVal = ""
+    timedOut = []
 
     try:
-        retVal = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).communicate()[0] or ""
+        popenKwargs = {"shell": True, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "env": env}
+        if timeout:
+            # shell=True's Popen.pid is the shell, not the (possibly grandchild) command it runs -
+            # killing just that pid leaves the real child holding the stdout pipe open, so
+            # communicate() keeps blocking past the deadline; run it in its own group/session instead
+            # so the whole tree can be killed at once
+            if IS_WIN:
+                popenKwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                popenKwargs["preexec_fn"] = os.setsid
+
+        process = subprocess.Popen(cmd, **popenKwargs)
+
+        def _kill():
+            timedOut.append(True)
+            try:
+                if IS_WIN:
+                    subprocess.call(["taskkill", "/F", "/T", "/PID", str(process.pid)])
+                else:
+                    os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            except Exception:
+                pass
+
+        timer = threading.Timer(timeout, _kill) if timeout else None
+        if timer:
+            timer.daemon = True
+            timer.start()
+
+        retVal = process.communicate()[0] or ""
+
+        if timer:
+            timer.cancel()
     except Exception as ex:
         retVal = getSafeExString(ex)
     finally:
         retVal = getText(retVal)
+        if timedOut:
+            retVal += "\n[shellExec] child process tree killed after exceeding %d-second timeout" % timeout
 
     return retVal
 
@@ -2447,7 +2714,7 @@ def getSQLSnippet(dbms, sfile, **variables):
         retVal = retVal.replace(_, randomStr())
 
     for _ in re.findall(r"%RANDINT\d+%", retVal, re.I):
-        retVal = retVal.replace(_, randomInt())
+        retVal = retVal.replace(_, getText(randomInt()))
 
     variables = re.findall(r"(?<!\bLIKE ')%(\w+)%", retVal, re.I)
 
@@ -2465,7 +2732,7 @@ def getSQLSnippet(dbms, sfile, **variables):
 
     return retVal
 
-def readCachedFileContent(filename, mode="rb"):
+def readCachedFileContent(filename, mode='r'):
     """
     Cached reading of file content (avoiding multiple same file reading)
 
@@ -2473,19 +2740,23 @@ def readCachedFileContent(filename, mode="rb"):
     True
     """
 
-    if filename not in kb.cache.content:
+    content = kb.cache.content.get(filename)
+
+    if content is None:
         with kb.locks.cache:
-            if filename not in kb.cache.content:
+            content = kb.cache.content.get(filename)
+            if content is None:
                 checkFile(filename)
                 try:
                     with openFile(filename, mode) as f:
-                        kb.cache.content[filename] = f.read()
+                        content = f.read()
+                        kb.cache.content[filename] = content
                 except (IOError, OSError, MemoryError) as ex:
                     errMsg = "something went wrong while trying "
                     errMsg += "to read the content of file '%s' ('%s')" % (filename, getSafeExString(ex))
                     raise SqlmapSystemException(errMsg)
 
-    return kb.cache.content[filename]
+    return content
 
 def average(values):
     """
@@ -2502,7 +2773,7 @@ def stdev(values):
     """
     Computes standard deviation of a list of numbers.
 
-    # Reference: http://www.goldb.org/corestats.html
+    # Reference: https://web.archive.org/web/20130921114655/http://goldb.org/corestats.html
 
     >>> "%.3f" % stdev([0.9, 0.9, 0.9, 1.0, 0.8, 0.9])
     '0.063'
@@ -2527,31 +2798,23 @@ def calculateDeltaSeconds(start):
 
 def initCommonOutputs():
     """
-    Initializes dictionary containing common output values used by "good samaritan" feature
+    Initializes the per-context dictionary of common identifier names used by the
+    predictive-inference feature to shortcut blind table/column name enumeration.
+    Sourced directly from the curated '--common-tables'/'--common-columns' wordlists
+    (real-world, app-focused names); prediction only ever reorders the charset or
+    confirms a whole value, so it never penalizes a miss.
 
-    >>> initCommonOutputs(); "information_schema" in kb.commonOutputs["Databases"]
+    >>> initCommonOutputs(); "users" in kb.commonOutputs["Tables"]
     True
     """
 
     kb.commonOutputs = {}
-    key = None
 
-    with openFile(paths.COMMON_OUTPUTS, 'r') as f:
-        for line in f:
-            if line.find('#') != -1:
-                line = line[:line.find('#')]
-
-            line = line.strip()
-
-            if len(line) > 1:
-                if line.startswith('[') and line.endswith(']'):
-                    key = line[1:-1]
-                elif key:
-                    if key not in kb.commonOutputs:
-                        kb.commonOutputs[key] = set()
-
-                    if line not in kb.commonOutputs[key]:
-                        kb.commonOutputs[key].add(line)
+    for key, path in (("Tables", paths.COMMON_TABLES), ("Columns", paths.COMMON_COLUMNS)):
+        try:
+            kb.commonOutputs[key] = set(getFileItems(path))
+        except SqlmapSystemException:
+            kb.commonOutputs[key] = set()
 
 def getFileItems(filename, commentPrefix='#', unicoded=True, lowercase=False, unique=False):
     """
@@ -2595,19 +2858,17 @@ def getFileItems(filename, commentPrefix='#', unicoded=True, lowercase=False, un
 
     return retVal if not unique else list(retVal.keys())
 
-def goGoodSamaritan(prevValue, originalCharset):
+def predictValue(prevValue, originalCharset):
     """
-    Function for retrieving parameters needed for common prediction (good
-    samaritan) feature.
+    Predictive-inference helper: given the value retrieved so far (prefix), consult the
+    per-context common-identifier set (kb.commonOutputs[kb.partRun], from the common-
+    tables/common-columns wordlists) to shortcut blind extraction.
 
     prevValue: retrieved query output so far (e.g. 'i').
 
-    Returns commonValue if there is a complete single match (in kb.partRun
-    of txt/common-outputs.txt under kb.partRun) regarding parameter
-    prevValue. If there is no single value match, but multiple, commonCharset is
-    returned containing more probable characters (retrieved from matched
-    values in txt/common-outputs.txt) together with the rest of charset as
-    otherCharset.
+    Returns commonValue when a single wordlist entry matches the prefix (the whole value
+    can be confirmed in one request); otherwise commonCharset holds the more probable
+    next characters (reordered ahead of otherCharset) so the bisection converges faster.
     """
 
     if kb.commonOutputs is None:
@@ -2666,14 +2927,17 @@ def goGoodSamaritan(prevValue, originalCharset):
 def getPartRun(alias=True):
     """
     Goes through call stack and finds constructs matching
-    conf.dbmsHandler.*. Returns it or its alias used in 'txt/common-outputs.txt'
+    conf.dbmsHandler.*. Returns it or its predictive-inference context alias (e.g. 'Tables'/'Columns')
     """
 
     retVal = None
     commonPartsDict = optDict["Enumeration"]
 
     try:
-        stack = [item[4][0] if isinstance(item[4], list) else '' for item in inspect.stack()]
+        stack, frame = [], sys._getframe()
+        while frame:  # Note: inspect.stack() is order of magnitude slower (being run for each retrieved value)
+            stack.append(linecache.getline(frame.f_code.co_filename, frame.f_lineno))
+            frame = frame.f_back
 
         # Goes backwards through the stack to find the conf.dbmsHandler method
         # calling this function
@@ -2690,7 +2954,7 @@ def getPartRun(alias=True):
             if retVal is not None:
                 break
 
-    # Reference: http://coding.derkeiler.com/Archive/Python/comp.lang.python/2004-06/2267.html
+    # Reference: https://web.archive.org/web/20080611053647/http://coding.derkeiler.com/Archive/Python/comp.lang.python/2004-06/2267.html
     except TypeError:
         pass
 
@@ -2702,9 +2966,9 @@ def getPartRun(alias=True):
 
 def longestCommonPrefix(*sequences):
     """
-    Returns longest common prefix occuring in given sequences
+    Returns longest common prefix occurring in given sequences
 
-    # Reference: http://boredzo.org/blog/archives/2007-01-06/longest-common-prefix-in-python-2
+    # Reference: https://boredzo.org/blog/archives/2007-01-06/longest-common-prefix-in-python-2
 
     >>> longestCommonPrefix('foobar', 'fobar')
     'fo'
@@ -2793,6 +3057,50 @@ def wasLastResponseHTTPError():
     threadData = getCurrentThreadData()
     return threadData.lastHTTPError and threadData.lastHTTPError[0] == threadData.lastRequestUID
 
+def setSocketOption(sock, name):
+    """
+    Turns on a TCP option (e.g. TCP_NODELAY) if supported by the platform
+    """
+
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), 1)
+    except (AttributeError, socket.error):
+        pass
+
+def stripTimeOutliers(values):
+    """
+    Returns L{values} with high (spike) outliers removed, using a robust median/MAD cutoff.
+
+    A single network spike that lands in the time-response model would otherwise inflate both the
+    average and the standard deviation, exploding the delay threshold (avg + 7*stdev) so that genuine
+    time-delays are no longer recognized. MAD is robust to a minority of outliers, so the cutoff is
+    computed from the clean bulk even when the sample already contains a spike. On a clean model no
+    value exceeds median + 10*MAD, so it is returned unchanged (identical avg/stdev/threshold).
+
+    >>> len(stripTimeOutliers([0.1, 0.12] * 8 + [9.0]))   # a lone 9s spike is dropped (17->16)
+    16
+    >>> len(stripTimeOutliers([0.1, 0.12] * 8))           # a clean model is left intact (no-op)
+    16
+    >>> len(stripTimeOutliers([0.1, 0.12, 0.11, 1.1] * 8))   # each fourth response is slow (i.e. not an outlier)
+    32
+    """
+
+    if not values or len(values) < MIN_TIME_RESPONSES // 2:
+        return values
+
+    ordered = sorted(values)
+    median = ordered[len(ordered) // 2]
+    mad = sorted(abs(_ - median) for _ in values)[len(values) // 2]
+
+    if mad <= 0:  # degenerate (near-constant model) - nothing robust to trim on
+        return values
+
+    cutoff = median + TIME_OUTLIER_MAD_COEFF * 1.4826 * mad
+    retVal = [_ for _ in values if _ <= cutoff]
+
+    # Note: more of them are the way how the target behaves (e.g. each fourth response being slow), hence, without them a slow response would be taken for a delay
+    return retVal if len(values) - len(retVal) <= max(1, len(values) // 10) else values
+
 def wasLastResponseDelayed():
     """
     Returns True if the last web request resulted in a time-delay
@@ -2800,18 +3108,21 @@ def wasLastResponseDelayed():
 
     # 99.9999999997440% of all non time-based SQL injection affected
     # response times should be inside +-7*stdev([normal response times])
-    # Math reference: http://www.answers.com/topic/standard-deviation
+    # Math reference: https://www.answers.com/topic/standard-deviation
 
-    deviation = stdev(kb.responseTimes.get(kb.responseTimeMode, []))
+    # spike outliers (e.g. a GC pause / retransmit during baseline sampling) are stripped first, so a
+    # single lagging response can't inflate the model and hide every genuine delay behind it
+    sample = stripTimeOutliers(kb.responseTimes.get(kb.responseTimeMode, []))
+    deviation = stdev(sample)
     threadData = getCurrentThreadData()
 
     if deviation and not conf.direct and not conf.disableStats:
         if len(kb.responseTimes[kb.responseTimeMode]) < MIN_TIME_RESPONSES:
             warnMsg = "time-based standard deviation method used on a model "
-            warnMsg += "with less than %d response times" % MIN_TIME_RESPONSES
+            warnMsg += "with fewer than %d response times" % MIN_TIME_RESPONSES
             logger.warning(warnMsg)
 
-        lowerStdLimit = average(kb.responseTimes[kb.responseTimeMode]) + TIME_STDEV_COEFF * deviation
+        lowerStdLimit = average(sample) + TIME_STDEV_COEFF * deviation
         retVal = (threadData.lastQueryDuration >= max(MIN_VALID_DELAYED_RESPONSE, lowerStdLimit))
 
         if not kb.testMode and retVal:
@@ -2835,12 +3146,16 @@ def adjustTimeDelay(lastQueryDuration, lowerStdLimit):
     Provides tip for adjusting time delay in time-based data retrieval
     """
 
-    candidate = (1 if not isHeavyQueryBased() else 2) + int(round(lowerStdLimit))
+    candidate = 1 + int(round(lowerStdLimit))
+    minDuration = MIN_VALID_DELAYED_RESPONSE if not isHeavyQueryBased() else 2 * max(MIN_VALID_DELAYED_RESPONSE, lowerStdLimit)  # Note: to prevent problems with fast responses for heavy queries (their duration scales with CPU, hence the safety margin)
+
+    if isHeavyQueryBased() and lastQueryDuration / (1.0 * conf.timeSec / candidate) <= minDuration:
+        candidate += 1
 
     kb.delayCandidates = [candidate] + kb.delayCandidates[:-1]
 
     if all((_ == candidate for _ in kb.delayCandidates)) and candidate < conf.timeSec:
-        if lastQueryDuration / (1.0 * conf.timeSec / candidate) > MIN_VALID_DELAYED_RESPONSE:  # Note: to prevent problems with fast responses for heavy-queries like RANDOMBLOB
+        if lastQueryDuration / (1.0 * conf.timeSec / candidate) > minDuration:
             conf.timeSec = candidate
 
             infoMsg = "adjusting time delay to "
@@ -2868,23 +3183,30 @@ def extractErrorMessage(page):
     retVal = None
 
     if isinstance(page, six.string_types):
-        if wasLastResponseDBMSError():
-            page = re.sub(r"<[^>]+>", "", page)
-
         for regex in ERROR_PARSING_REGEXES:
             match = re.search(regex, page, re.IGNORECASE)
 
             if match:
                 candidate = htmlUnescape(match.group("result")).replace("<br>", "\n").strip()
-                if candidate and (1.0 * len(re.findall(r"[^A-Za-z,. ]", candidate)) / len(candidate) > MIN_ERROR_PARSING_NON_WRITING_RATIO):
+                # Note: only the generic '(fatal|error|warning|exception): ...' regexes can capture
+                # arbitrary prose, so guard those with the non-writing-char ratio; the specific
+                # DBMS-signature regexes (e.g. MSSQL 'Unclosed quotation mark ...') are definitive and
+                # must not be discarded just because the message happens to read like plain text
+                generic = "(fatal|error|warning|exception)" in regex
+                if candidate and (not generic or 1.0 * len(re.findall(r"[^A-Za-z,. ]", candidate)) / len(candidate) > MIN_ERROR_PARSING_NON_WRITING_RATIO):
                     retVal = candidate
                     break
 
         if not retVal and wasLastResponseDBMSError():
-            match = re.search(r"[^\n]*SQL[^\n:]*:[^\n]*", page, re.IGNORECASE)
+            page = re.sub(r"<[^>]+>", "", page)
 
-            if match:
-                retVal = match.group(0)
+            # Note: line by line, as doing it with a single regular expression takes quadratic time (e.g. in case of a minified page)
+            for line in page.split('\n'):
+                match = re.search(r"SQL", line, re.IGNORECASE)
+
+                if match and ':' in line[match.end():]:
+                    retVal = line
+                    break
 
     return retVal
 
@@ -2896,6 +3218,7 @@ def findLocalPort(ports):
     retVal = None
 
     for port in ports:
+        s = None
         try:
             try:
                 s = socket._orig_socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -2907,10 +3230,11 @@ def findLocalPort(ports):
         except socket.error:
             pass
         finally:
-            try:
-                s.close()
-            except socket.error:
-                pass
+            if s is not None:
+                try:
+                    s.close()
+                except socket.error:
+                    pass
 
     return retVal
 
@@ -2923,22 +3247,15 @@ def findMultipartPostBoundary(post):
     """
 
     retVal = None
-
-    done = set()
-    candidates = []
+    counts = {}
 
     for match in re.finditer(r"(?m)^--(.+?)(--)?$", post or ""):
-        _ = match.group(1).strip().strip('-')
+        boundary = match.group(1).strip().strip('-')
+        counts[boundary] = counts.get(boundary, 0) + 1
 
-        if _ in done:
-            continue
-        else:
-            candidates.append((post.count(_), _))
-            done.add(_)
-
-    if candidates:
-        candidates.sort(key=lambda _: _[0], reverse=True)
-        retVal = candidates[0][1]
+    if counts:
+        sorted_boundaries = sorted(counts.items(), key=lambda x: x[1], reverse=True)
+        retVal = sorted_boundaries[0][0]
 
     return retVal
 
@@ -2952,6 +3269,8 @@ def urldecode(value, encoding=None, unsafe="%%?&=;+%s" % CUSTOM_INJECTION_MARK_C
     True
     >>> urldecode(b'AND%201%3E%282%2B3%29%23', convall=False) == 'AND 1>(2%2B3)#'
     True
+    >>> urldecode(u'J%C3%B6rg', convall=True) == u'J\\xf6rg'
+    True
     """
 
     result = value
@@ -2960,14 +3279,14 @@ def urldecode(value, encoding=None, unsafe="%%?&=;+%s" % CUSTOM_INJECTION_MARK_C
         value = getUnicode(value)
 
         if convall:
+            value = getBytes(value, unsafe=False) if six.PY2 else value  # Note: otherwise, each decoded byte would become a character on its own
             result = _urllib.parse.unquote_plus(value) if spaceplus else _urllib.parse.unquote(value)
         else:
             result = value
-            charset = set(string.printable) - set(unsafe)
 
             def _(match):
                 char = decodeHex(match.group(1), binary=False)
-                return char if char in charset else match.group(0)
+                return char if char not in unsafe else match.group(0)
 
             if spaceplus:
                 result = result.replace('+', ' ')  # plus sign has a special meaning in URL encoded data (hence the usage of _urllib.parse.unquote_plus in convall case)
@@ -3003,7 +3322,7 @@ def urlencode(value, safe="%&=-_", convall=False, limit=False, spaceplus=False):
 
         if Backend.isDbms(DBMS.MSSQL) and not kb.tamperFunctions and any(ord(_) > 255 for _ in value):
             warnMsg = "if you experience problems with "
-            warnMsg += "non-ASCII identifier names "
+            warnMsg += "non-ASCII identifier names, "
             warnMsg += "you are advised to rerun with '--tamper=charunicodeencode'"
             singleTimeWarnMessage(warnMsg)
 
@@ -3058,8 +3377,8 @@ def runningAsAdmin():
         isAdmin = isinstance(_, (float, six.integer_types)) and _ == 1
     else:
         errMsg = "sqlmap is not able to check if you are running it "
-        errMsg += "as an administrator account on this platform. "
-        errMsg += "sqlmap will assume that you are an administrator "
+        errMsg += "under an administrator account on this platform. "
+        errMsg += "sqlmap will assume that you are an administrator, "
         errMsg += "which is mandatory for the requested takeover attack "
         errMsg += "to work properly"
         logger.error(errMsg)
@@ -3074,7 +3393,7 @@ def logHTTPTraffic(requestLogMsg, responseLogMsg, startTime=None, endTime=None):
     """
 
     if conf.harFile:
-        conf.httpCollector.collectRequest(requestLogMsg, responseLogMsg, startTime, endTime)
+        conf.httpCollector.collectRequest(requestLogMsg, responseLogMsg, startTime, endTime, scheme=conf.scheme)
 
     if conf.trafficFile:
         with kb.locks.log:
@@ -3109,7 +3428,7 @@ def getPublicTypeMembers(type_, onlyValues=False):
 
 def enumValueToNameLookup(type_, value_):
     """
-    Returns name of a enum member with a given value
+    Returns name of an enum member with a given value
 
     >>> enumValueToNameLookup(SORT_ORDER, 100)
     'LAST'
@@ -3161,11 +3480,48 @@ def extractTextTagContent(page):
 
     if REFLECTED_VALUE_MARKER in page:
         try:
-            page = re.sub(r"(?i)[^\s>]*%s[^\s<]*" % REFLECTED_VALUE_MARKER, "", page)
+            page = re.sub(r"(?i)(?:(?<![^\s>])|(?=<))[^\s>]*%s[^\s<]*" % REFLECTED_VALUE_MARKER, "", page)  # Note: anchored, as otherwise it takes quadratic time (e.g. in case of inlined Base64 images)
         except MemoryError:
             page = page.replace(REFLECTED_VALUE_MARKER, "")
 
+    page = extractRegexResult(r"(?s)\A(?P<result>.*>[^<]+)", page) or ""  # Note: tags without any text after them would (each) be searched up to the end of page
+
     return filterNone(_.group("result").strip() for _ in re.finditer(TEXT_TAG_REGEX, page))
+
+def extractStructuralTokens(page):
+    """
+    Returns a set of value-free structural tokens (tag names and class/id attribute hooks) of a
+    (HTML) page, discarding all textual content. Used for structure-aware page comparison when the
+    page is byte-unstable but structurally stable (e.g. dynamic result rows in a fixed layout), so
+    that dynamic text does not perturb the comparison while a structural change (e.g. a results
+    table appearing or disappearing) still does. HTML counterpart of jsonMinimize()
+
+    >>> sorted(extractStructuralTokens(u'<div id="g" class="a b"><span>x</span></div>')) == [u'cls:div.a', u'cls:div.b', u'id:div#g', u'tag:div', u'tag:span']
+    True
+    >>> extractStructuralTokens(u'<table><tr><td>1</td></tr></table>') == set([u'tag:table', u'tag:tr', u'tag:td'])
+    True
+    >>> extractStructuralTokens(u'') == set()
+    True
+    """
+
+    page = (page or "").replace(REFLECTED_VALUE_MARKER, "")     # Note: tag itself has to stay as it is a part of the original page too (e.g. <input name="id" value="1">)
+    page = _removeMarkup(page, " ")
+
+    retVal = set()
+
+    for match in re.finditer(STRUCTURAL_TAG_REGEX, page):
+        tag = match.group(1).lower()
+        attrs = match.group(2) or ""
+        retVal.add("tag:%s" % tag)
+        for _ in re.finditer(STRUCTURAL_CLASS_REGEX, attrs):
+            for value in (_.group(1) or _.group(2) or _.group(3) or "").split():
+                retVal.add("cls:%s.%s" % (tag, value))
+        for _ in re.finditer(STRUCTURAL_ID_REGEX, attrs):
+            value = (_.group(1) or _.group(2) or _.group(3) or "").strip()
+            if value:
+                retVal.add("id:%s#%s" % (tag, value))
+
+    return retVal
 
 def trimAlphaNum(value):
     """
@@ -3208,7 +3564,16 @@ def isNumPosStrValue(value):
 
     return retVal
 
-@cachedmethod
+# DBMS_DICT is static, so the alias -> enum resolution is precomputed once into a
+# lookup table (replacing a per-call @cachedmethod + linear scan). aliasToDbmsEnum()
+# is a hot path (Backend.getIdentifiedDbms() calls it constantly). Building via
+# setdefault in dict order preserves the original first-match-wins semantics.
+_DBMS_ALIAS_MAP = {}
+for _dbmsKey, _dbmsItem in DBMS_DICT.items():
+    for _dbmsAlias in _dbmsItem[0]:
+        _DBMS_ALIAS_MAP.setdefault(_dbmsAlias, _dbmsKey)
+    _DBMS_ALIAS_MAP.setdefault(_dbmsKey.lower(), _dbmsKey)
+
 def aliasToDbmsEnum(dbms):
     """
     Returns major DBMS name from a given alias
@@ -3217,20 +3582,16 @@ def aliasToDbmsEnum(dbms):
     'Microsoft SQL Server'
     """
 
-    retVal = None
+    return _DBMS_ALIAS_MAP.get(dbms.lower()) if dbms else None
 
-    if dbms:
-        for key, item in DBMS_DICT.items():
-            if dbms.lower() in item[0] or dbms.lower() == key.lower():
-                retVal = key
-                break
-
-    return retVal
-
-def findDynamicContent(firstPage, secondPage):
+def findDynamicContent(firstPage, secondPage, merge=False):
     """
     This function checks if the provided pages have dynamic content. If they
     are dynamic, proper markings will be made
+
+    Note: with merge=True the newly found markings are accumulated into the
+    existing ones (e.g. when refining across multiple original-page samples)
+    instead of replacing them
 
     >>> findDynamicContent("Lorem ipsum dolor sit amet, congue tation referrentur ei sed. Ne nec legimus habemus recusabo, natum reque et per. Facer tritani reprehendunt eos id, modus constituam est te. Usu sumo indoctum ad, pri paulo molestiae complectitur no.", "Lorem ipsum dolor sit amet, congue tation referrentur ei sed. Ne nec legimus habemus recusabo, natum reque et per. <script src='ads.js'></script>Facer tritani reprehendunt eos id, modus constituam est te. Usu sumo indoctum ad, pri paulo molestiae complectitur no.")
     >>> kb.dynamicMarkings
@@ -3243,15 +3604,29 @@ def findDynamicContent(firstPage, secondPage):
     infoMsg = "searching for dynamic content"
     singleTimeLogMessage(infoMsg)
 
-    blocks = list(SequenceMatcher(None, firstPage, secondPage).get_matching_blocks())
-    kb.dynamicMarkings = []
+    try:
+        blocks = list(SequenceMatcher(None, firstPage, secondPage).get_matching_blocks())
+    except (MemoryError, TypeError, SystemError, ValueError, AttributeError):
+        # difflib can blow up on pathological/oversized input (and, rarely, with
+        # interpreter-level errors under heavy threading); a failed dynamic-content
+        # search must degrade gracefully rather than abort the whole scan - mirrors the
+        # guard around the ratio computation in lib/request/comparison.py
+        return
 
-    # Removing too small matching blocks
-    for block in blocks[:]:
-        (_, _, length) = block
+    if not merge:
+        kb.dynamicMarkings = []
 
-        if length <= 2 * DYNAMICITY_BOUNDARY_LENGTH:
-            blocks.remove(block)
+    # Structured (JSON) documents are compared in their minimized form (e.g. lib/request/comparison.py), hence marking volatile values there too
+    first, second = jsonMinimize(firstPage), jsonMinimize(secondPage)
+    if first and second:
+        first, second = (dict(re.findall(r"(?m)^(.*?=)(.*)$", _)) for _ in (first, second))
+        for path in sorted(first):
+            marking = ("\n%s" % path, "\n")
+            if not path.endswith("__len__=") and path in second and first[path] != second[path] and marking not in kb.dynamicMarkings:
+                kb.dynamicMarkings.append(marking)
+
+    # Removing too small matching blocks (filter once; repeated list.remove() was quadratic on block count)
+    blocks = [block for block in blocks if block[2] > 2 * DYNAMICITY_BOUNDARY_LENGTH]
 
     # Making of dynamic markings based on prefix/suffix principle
     if len(blocks) > 0:
@@ -3273,20 +3648,42 @@ def findDynamicContent(firstPage, secondPage):
                 suffix = suffix[:DYNAMICITY_BOUNDARY_LENGTH]
 
                 for _ in (firstPage, secondPage):
-                    match = re.search(r"(?s)%s(.+)%s" % (re.escape(prefix), re.escape(suffix)), _)
+                    match = re.search(r"(?s)%s(.+?)%s" % (re.escape(prefix), re.escape(suffix)), _)
                     if match:
                         infix = match.group(1)
                         if infix[0].isalnum():
-                            prefix = trimAlphaNum(prefix)
+                            prefix = re.sub(r"\d+(?:[.:-]\d+)*[.:-]\Z", "", trimAlphaNum(prefix)) or prefix  # Note: leading part of time (e.g. 19:10:) is going to be changed too
                         if infix[-1].isalnum():
                             suffix = trimAlphaNum(suffix)
                         break
 
-            kb.dynamicMarkings.append((prefix if prefix else None, suffix if suffix else None))
+            # Note: changing value can (by a chance) have the same start/end in both pages
+            elif prefix and firstPage[blocks[i][0] + blocks[i][2]].isalnum():
+                prefix = re.sub(r"[^\W_]+\Z", "", prefix) or prefix
+            elif suffix and firstPage[blocks[i + 1][0] - 1].isalnum():
+                suffix = re.sub(r"\A[^\W_]+", "", suffix) or suffix
+
+            marking = (prefix if prefix else None, suffix if suffix else None)
+            if marking not in kb.dynamicMarkings:  # Note: avoiding duplicates (e.g. when accumulating markings across samples)
+                kb.dynamicMarkings.append(marking)
 
     if len(kb.dynamicMarkings) > 0:
         infoMsg = "dynamic content marked for removal (%d region%s)" % (len(kb.dynamicMarkings), 's' if len(kb.dynamicMarkings) > 1 else '')
         singleTimeLogMessage(infoMsg)
+
+def isJsonMarking(marking):
+    """
+    Checks if the dynamic marking represents a (volatile) value inside of a minimized JSON document (cf. jsonMinimize())
+
+    >>> isJsonMarking(("\\n.time=", "\\n"))
+    True
+    >>> isJsonMarking(("Time: ", "</b>"))
+    False
+    """
+
+    prefix, suffix = marking
+
+    return suffix == "\n" and (prefix or "").startswith("\n") and prefix.endswith("=")
 
 def removeDynamicContent(page):
     """
@@ -3295,17 +3692,28 @@ def removeDynamicContent(page):
     """
 
     if page:
+        paths = set()
+
         for item in kb.dynamicMarkings:
             prefix, suffix = item
 
             if prefix is None and suffix is None:
                 continue
+            elif isJsonMarking(item):
+                paths.add(prefix[1:])
+            elif type(prefix or suffix) is type(page) and not (prefix and suffix):  # Note: border markings can be (very) long, hence avoiding (slow) regular expressions
+                index = page.find(prefix or suffix, 0 if prefix else 1)
+                if index != -1:
+                    page = page[index:] if suffix else page[:index + len(prefix)]
             elif prefix is None:
-                page = re.sub(r"(?s)^.+%s" % re.escape(suffix), suffix.replace('\\', r'\\'), page)
+                page = re.sub(r"(?s)^.+?%s" % re.escape(suffix), suffix.replace('\\', r'\\'), page)
             elif suffix is None:
                 page = re.sub(r"(?s)%s.+$" % re.escape(prefix), prefix.replace('\\', r'\\'), page)
             else:
-                page = re.sub(r"(?s)%s.+%s" % (re.escape(prefix), re.escape(suffix)), "%s%s" % (prefix.replace('\\', r'\\'), suffix.replace('\\', r'\\')), page)
+                page = re.sub(r"(?s)%s.*?%s" % (re.escape(prefix), re.escape(suffix)), "%s%s" % (prefix.replace('\\', r'\\'), suffix.replace('\\', r'\\')), page)
+
+        if paths and isinstance(page, six.text_type):  # Note: all at once, as there can be thousands of them
+            page = re.sub(r"(?m)^(.*?=).*$", lambda match: match.group(1) if match.group(1) in paths else match.group(0), page)
 
     return page
 
@@ -3327,7 +3735,7 @@ def filterStringValue(value, charRegex, replacement=""):
 
 def filterControlChars(value, replacement=' '):
     """
-    Returns string value with control chars being supstituted with replacement character
+    Returns string value with control chars being substituted with replacement character
 
     >>> filterControlChars('AND 1>(2+3)\\n--')
     'AND 1>(2+3) --'
@@ -3339,14 +3747,14 @@ def filterNone(values):
     """
     Emulates filterNone([...]) functionality
 
-    >>> filterNone([1, 2, "", None, 3])
-    [1, 2, 3]
+    >>> filterNone([1, 2, "", None, 3, 0])
+    [1, 2, 3, 0]
     """
 
     retVal = values
 
     if isinstance(values, _collections.Iterable):
-        retVal = [_ for _ in values if _]
+        retVal = [_ for _ in values if _ or _ == 0]
 
     return retVal
 
@@ -3380,46 +3788,44 @@ def isDBMSVersionAtLeast(minimum):
     if not any(isNoneValue(_) for _ in (Backend.getVersion(), minimum)) and Backend.getVersion() != UNKNOWN_DBMS_VERSION:
         version = Backend.getVersion().replace(" ", "").rstrip('.')
 
-        correction = 0.0
+        # Note: a fuzzy/ranged detected version (e.g. '>2', '<2') is captured as a sign so an
+        # otherwise-equal comparison still resolves in the right direction
+        vSign = 0
         if ">=" in version:
             pass
         elif '>' in version:
-            correction = VERSION_COMPARISON_CORRECTION
+            vSign = 1
         elif '<' in version:
-            correction = -VERSION_COMPARISON_CORRECTION
+            vSign = -1
 
         version = extractRegexResult(r"(?P<result>[0-9][0-9.]*)", version)
 
         if version:
-            if '.' in version:
-                parts = version.split('.', 1)
-                parts[1] = filterStringValue(parts[1], '[0-9]')
-                version = '.'.join(parts)
+            minimum = minimum if isinstance(minimum, six.string_types) else getUnicode(minimum)
 
-            try:
-                version = float(filterStringValue(version, '[0-9.]')) + correction
-            except ValueError:
-                return None
+            mSign = 0
+            if minimum.startswith(">="):
+                pass
+            elif minimum.startswith(">"):
+                mSign = 1
 
-            if isinstance(minimum, six.string_types):
-                if '.' in minimum:
-                    parts = minimum.split('.', 1)
-                    parts[1] = filterStringValue(parts[1], '[0-9]')
-                    minimum = '.'.join(parts)
+            minimum = extractRegexResult(r"(?P<result>[0-9][0-9.]*)", minimum)
 
-                correction = 0.0
-                if minimum.startswith(">="):
-                    pass
-                elif minimum.startswith(">"):
-                    correction = VERSION_COMPARISON_CORRECTION
+            if minimum:
+                # Note: compare dotted versions component-wise as int tuples, not as floats; a float
+                # collapses e.g. 5.4.3->5.43 and 5.10.0->5.100(==5.1), silently mis-ordering multi-part
+                # or multi-digit-minor versions (MariaDB 10.11, PostgreSQL 9.10, Presto 0.99 vs 0.178)
+                vParts = tuple(int(_) for _ in re.findall(r"\d+", version))
+                mParts = tuple(int(_) for _ in re.findall(r"\d+", minimum))
+                length = max(len(vParts), len(mParts))
+                vParts += (0,) * (length - len(vParts))
+                mParts += (0,) * (length - len(mParts))
 
-                minimum = float(filterStringValue(minimum, '[0-9.]')) + correction
-
-            retVal = version >= minimum
+                retVal = (vParts, vSign) >= (mParts, mSign)
 
     return retVal
 
-def parseSqliteTableSchema(value):
+def parseSqliteTableSchema(value, tbl=None):
     """
     Parses table column names and types from specified SQLite table schema
 
@@ -3428,9 +3834,9 @@ def parseSqliteTableSchema(value):
     True
     >>> tuple(kb.data.cachedColumns[conf.db][conf.tbl].items()) == (('id', 'INTEGER'), ('name', 'TEXT'))
     True
-    >>> parseSqliteTableSchema("CREATE TABLE dummy(`foo bar` BIGINT, \\"foo\\" VARCHAR, 'bar' TEXT)");
+    >>> parseSqliteTableSchema("CREATE TABLE dummy(`foo bar` BIGINT, \\"foo\\" VARCHAR, 'bar' TEXT, [primary] INT)");
     True
-    >>> tuple(kb.data.cachedColumns[conf.db][conf.tbl].items()) == (('foo bar', 'BIGINT'), ('foo', 'VARCHAR'), ('bar', 'TEXT'))
+    >>> tuple(kb.data.cachedColumns[conf.db][conf.tbl].items()) == (('foo bar', 'BIGINT'), ('foo', 'VARCHAR'), ('bar', 'TEXT'), ('primary', 'INT'))
     True
     >>> parseSqliteTableSchema("CREATE TABLE suppliers(\\n\\tsupplier_id INTEGER PRIMARY KEY DESC,\\n\\tname TEXT NOT NULL\\n);");
     True
@@ -3440,28 +3846,62 @@ def parseSqliteTableSchema(value):
     True
     >>> tuple(kb.data.cachedColumns[conf.db][conf.tbl].items()) == (('country_id', 'INTEGER'), ('language_id', 'INTEGER'))
     True
+    >>> parseSqliteTableSchema("CREATE TABLE notes(id INTEGER, -- old, unused\\n/* foo, bar */ body TEXT DEFAULT 'x, y', kind TEXT CHECK (kind IN (\\n'a',\\n'b')), size INT)");
+    True
+    >>> tuple(kb.data.cachedColumns[conf.db][conf.tbl].items()) == (('id', 'INTEGER'), ('body', 'TEXT'), ('kind', 'TEXT'), ('size', 'INT'))
+    True
+    >>> parseSqliteTableSchema("CREATE TABLE t(a$b INTEGER, c TEXT)")
+    True
+    >>> tuple(kb.data.cachedColumns[conf.db][conf.tbl].items()) == (('a$b', 'INTEGER'), ('c', 'TEXT'))
+    True
+    >>> parseSqliteTableSchema('CREATE TABLE t("Price (USD)" REAL, `foo,bar` INTEGER, "c""d" TEXT)')
+    True
+    >>> [unsafeSQLIdentificatorNaming(_) for _ in kb.data.cachedColumns[conf.db][conf.tbl]] == ['Price (USD)', 'foo,bar', 'c"d']
+    True
     """
 
     retVal = False
 
+    # Note: (quoted) table name can contain parentheses too (e.g. "users (old)")
+    value = re.sub(r"(?is)\A(\s*CREATE\s+TABLE\s+)(?:\"(?:[^\"]|\"\")*\"|`(?:[^`]|``)*`|\[[^\]]*\]|'(?:[^']|'')*')", r"\g<1>", value or "")
     value = extractRegexResult(r"(?s)\((?P<result>.+)\)", value)
 
     if value:
         table = {}
         columns = OrderedDict()
 
-        value = re.sub(r"\(.+?\)", "", value).strip()
+        value = decodeStringEscape(value)
 
-        for match in re.finditer(r"(?:\A|,)\s*(([\"'`]).+?\2|\w+)(?:\s+(INT|INTEGER|TINYINT|SMALLINT|MEDIUMINT|BIGINT|UNSIGNED BIG INT|INT2|INT8|INTEGER|CHARACTER|VARCHAR|VARYING CHARACTER|NCHAR|NATIVE CHARACTER|NVARCHAR|TEXT|CLOB|LONGTEXT|BLOB|NONE|REAL|DOUBLE|DOUBLE PRECISION|FLOAT|REAL|NUMERIC|DECIMAL|BOOLEAN|DATE|DATETIME|NUMERIC)\b)?", decodeStringEscape(value), re.I):
-            column = match.group(1).strip(match.group(2) or "")
-            if re.search(r"(?i)\A(CONSTRAINT|PRIMARY|UNIQUE|CHECK|FOREIGN)\b", column.strip()):
+        # Note: removing everything that could contain a comma not being a column delimiter (i.e. comments, default literals and (nested) parentheses)
+        value = re.sub(r"(?is)('(?:[^']|'')*'|\"[^\"]*\"|`[^`]*`|\[[^\]]*\])|--[^\n]*|/\*.*?\*/", lambda match: match.group(1) or " ", value)
+        value = re.sub(r"(?i)\b(DEFAULT\s+)('(?:[^']|'')*'|\"[^\"]*\")", r"\1''", value)
+
+        # Note: quoted names can contain any character (e.g. "Price (USD)")
+        value = re.sub(r"(?s)'(?:[^']|'')*'|(\"(?:[^\"]|\"\")*\"|`(?:[^`]|``)*`|\[[^\]]*\])", lambda match: "%s%s%s" % (match.group(1)[0], encodeIdentificator(match.group(1)[1:-1], None), match.group(1)[-1]) if match.group(1) else match.group(0), value)
+
+        previous = None
+        while value != previous:
+            previous = value
+            value = re.sub(r"\((?:'[^']*'|[^()'])*\)", "", value)
+
+        # Note: options of a virtual table (e.g. FTS5's tokenize='porter') are not columns
+        value = re.sub(r"(?s),\s*\w+\s*=\s*('(?:[^']|'')*'|\"[^\"]*\"|\w*)", "", value)
+
+        value = value.strip()
+
+        for match in re.finditer(r"(?:\A|,)\s*(([\"'`]).+?\2|\[.+?\]|[\w$]+)(?:\s+(INT|INTEGER|TINYINT|SMALLINT|MEDIUMINT|BIGINT|UNSIGNED BIG INT|INT2|INT8|INTEGER|CHARACTER|VARCHAR|VARYING CHARACTER|NCHAR|NATIVE CHARACTER|NVARCHAR|TEXT|CLOB|LONGTEXT|BLOB|NONE|REAL|DOUBLE|DOUBLE PRECISION|FLOAT|REAL|NUMERIC|DECIMAL|BOOLEAN|DATE|DATETIME|NUMERIC)\b)?", value, re.I | re.U):
+            column = decodeIdentificator(match.group(1).strip(match.group(2) or "[]"), match.group(2))
+            if re.search(r"(?i)\A(CONSTRAINT|PRIMARY|UNIQUE|CHECK|FOREIGN)\b", match.group(1)):    # Note: quoted names (e.g. [primary]) are columns
                 continue
             retVal = True
 
-            columns[column] = match.group(3) or "TEXT"
+            columns[safeSQLIdentificatorNaming(column)] = match.group(3) or "TEXT"  # Note: stored escaped, as by all other column enumeration paths (e.g. 'my col' -> '`my col`')
 
-        table[safeSQLIdentificatorNaming(conf.tbl, True)] = columns
-        kb.data.cachedColumns[conf.db] = table
+        table[safeSQLIdentificatorNaming(tbl or conf.tbl, True)] = columns
+        if conf.db in kb.data.cachedColumns:
+            kb.data.cachedColumns[conf.db].update(table)
+        else:
+            kb.data.cachedColumns[conf.db] = table
 
     return retVal
 
@@ -3553,8 +3993,8 @@ def setOptimize():
     Sets options turned on by switch '-o'
     """
 
-    # conf.predictOutput = True
-    conf.keepAlive = True
+    # Note: persistent (Keep-Alive) connections are now used by default (see _setHTTPHandlers); predictive
+    # inference is now an inherent, always-on part of blind name enumeration (no longer a switch)
     conf.threads = 3 if conf.threads < 3 and cmdLineOptions.threads is None else conf.threads
     conf.nullConnection = not any((conf.data, conf.textOnly, conf.titles, conf.string, conf.notString, conf.regexp, conf.tor))
 
@@ -3602,11 +4042,18 @@ def saveConfig(conf, filename):
                     value = ""
 
             if isinstance(value, six.string_types):
-                value = value.replace("\n", "\n ")
+                # Note: value must not be able to introduce new options/sections (all of these are treated as line boundaries while reading)
+                value = re.sub(u"\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]", "\n ", getUnicode(value))
+                value = value.replace(CONFIG_LINE_MARKER, CONFIG_LINE_MARKER * 2)        # Note: escape literal marker occurrences, so they survive getConfigValue()
+                value = re.sub(r"\n (?=[\s#;]|\Z)", "\n %s" % CONFIG_LINE_MARKER, value)
+
+                # Note: surrounding whitespace (e.g. --suffix=" -- ") would be stripped while reading
+                if value != value.strip() or re.search(QUOTED_CONFIG_VALUE_REGEX, value):
+                    value = '"%s"' % value
 
             config.set(family, option, value)
 
-    with openFile(filename, "wb") as f:
+    with openFile(filename, 'w') as f:
         try:
             config.write(f)
         except IOError as ex:
@@ -3626,6 +4073,8 @@ def initTechnique(technique=None):
         if data:
             kb.pageTemplate, kb.errorIsNone = getPageTemplate(data.templatePayload, kb.injection.place)
             kb.matchRatio = data.matchRatio
+            kb.trueLength = data.get("trueLength")  # NOTE: absent in sessions stored before the '--lengths' switch was introduced
+
             kb.negativeLogic = (technique == PAYLOAD.TECHNIQUE.BOOLEAN) and (data.where == PAYLOAD.WHERE.NEGATIVE)
 
             # Restoring stored conf options
@@ -3682,8 +4131,8 @@ def unArrayizeValue(value):
     if isListLike(value):
         if not value:
             value = None
-        elif len(value) == 1 and not isListLike(value[0]):
-            value = value[0]
+        elif len(value) == 1 and not isListLike(next(iter(value))):  # Note: next(iter(...)) not value[0] - a set/OrderedSet is list-like but not subscriptable
+            value = next(iter(value))
         else:
             value = [_ for _ in flattenValue(value) if _ is not None]
             value = value[0] if len(value) > 0 else None
@@ -3715,10 +4164,12 @@ def joinValue(value, delimiter=','):
     '1,2'
     >>> joinValue('1')
     '1'
+    >>> joinValue(['1', None])
+    '1,None'
     """
 
     if isListLike(value):
-        retVal = delimiter.join(value)
+        retVal = delimiter.join(getText(getUnicode(_) if _ is not None else "None") for _ in value)
     else:
         retVal = value
 
@@ -3790,14 +4241,14 @@ def showHttpErrorCodes():
 
     if kb.httpErrorCodes:
         warnMsg = "HTTP error codes detected during run:\n"
-        warnMsg += ", ".join("%d (%s) - %d times" % (code, _http_client.responses[code] if code in _http_client.responses else '?', count) for code, count in kb.httpErrorCodes.items())
+        warnMsg += ", ".join("%d (%s) - %d time%s" % (code, _http_client.responses[code] if code in _http_client.responses else '?', count, 's' if count != 1 else '') for code, count in kb.httpErrorCodes.items())
         logger.warning(warnMsg)
         if any((str(_).startswith('4') or str(_).startswith('5')) and _ != _http_client.INTERNAL_SERVER_ERROR and _ != kb.originalCode for _ in kb.httpErrorCodes):
             msg = "too many 4xx and/or 5xx HTTP error codes "
             msg += "could mean that some kind of protection is involved (e.g. WAF)"
             logger.debug(msg)
 
-def openFile(filename, mode='r', encoding=UNICODE_ENCODING, errors="reversible", buffering=1):  # "buffering=1" means line buffered (Reference: http://stackoverflow.com/a/3168436)
+def openFile(filename, mode='r', encoding=UNICODE_ENCODING, errors="reversible", buffering=1):  # "buffering=1" means line buffered (Reference: https://stackoverflow.com/a/3168436)
     """
     Returns file handle of a given filename
 
@@ -3810,18 +4261,37 @@ def openFile(filename, mode='r', encoding=UNICODE_ENCODING, errors="reversible",
     # Reference: https://stackoverflow.com/a/37462452
     if 'b' in mode:
         buffering = 0
+        encoding = None
+    elif mode == 'r' and encoding == UNICODE_ENCODING:
+        encoding = "utf-8-sig"  # Note: transparently skipping a leading BOM (e.g. files saved with Notepad/PowerShell)
+
+        if filename != STDIN_PIPE_DASH and os.path.isfile(filename):
+            try:
+                with open(filename, "rb") as f:
+                    if f.read(2) in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):  # e.g. output redirected ('>') to a file in Windows PowerShell
+                        encoding = "utf-16"
+            except (IOError, OSError):
+                pass
+
+    if buffering == 1 and codecs_open is codecs.open:
+        # codecs.open() always opens the underlying file in binary mode, where line buffering
+        # (buffering=1) is unsupported: on Python 3.12+ it emits a benign RuntimeWarning and is
+        # silently downgraded to the default buffer size anyway. Request that default explicitly
+        # so the warning never reaches users (the >=3.14 _codecs_open shim handles buffering=1
+        # itself, preserving flush-on-newline, so this only adjusts the legacy codecs.open path).
+        buffering = -1
 
     if filename == STDIN_PIPE_DASH:
         if filename not in kb.cache.content:
-            kb.cache.content[filename] = sys.stdin.read()
+            kb.cache.content[filename] = getUnicode(sys.stdin.read())
 
         return contextlib.closing(io.StringIO(readCachedFileContent(filename)))
     else:
         try:
-            return codecs.open(filename, mode, encoding, errors, buffering)
+            return codecs_open(filename, mode, encoding, errors, buffering)
         except IOError:
             errMsg = "there has been a file opening error for filename '%s'. " % filename
-            errMsg += "Please check %s permissions on a file " % ("write" if mode and ('w' in mode or 'a' in mode or '+' in mode) else "read")
+            errMsg += "Please check %s permissions on the file " % ("write" if mode and ('w' in mode or 'a' in mode or '+' in mode) else "read")
             errMsg += "and that it's not locked by another process"
             raise SqlmapSystemException(errMsg)
 
@@ -3836,7 +4306,7 @@ def decodeIntToUnicode(value):
     """
     retVal = value
 
-    if isinstance(value, int):
+    if isinstance(value, six.integer_types):
         try:
             if value > 255:
                 _ = "%x" % value
@@ -3846,14 +4316,16 @@ def decodeIntToUnicode(value):
 
                 raw = decodeHex(_)
 
-                if Backend.isDbms(DBMS.MYSQL):
+                if Backend.isDbms(DBMS.MYSQL) or Backend.isDbms(DBMS.ORACLE):
                     # Reference: https://dev.mysql.com/doc/refman/8.0/en/string-functions.html#function_ord
+                    # Note: Oracle's ASCII() returns the same packed bytes of a character in the database character set (e.g. AL32UTF8)
                     # Note: https://github.com/sqlmapproject/sqlmap/issues/1531
                     retVal = getUnicode(raw, conf.encoding or UNICODE_ENCODING)
-                elif Backend.isDbms(DBMS.MSSQL):
+                elif Backend.getIdentifiedDbms() in (DBMS.MSSQL, DBMS.ACCESS):
                     # Reference: https://docs.microsoft.com/en-us/sql/relational-databases/collations/collation-and-unicode-support?view=sql-server-2017 and https://stackoverflow.com/a/14488478
-                    retVal = getUnicode(raw, "UTF-16-BE")
-                elif Backend.getIdentifiedDbms() in (DBMS.PGSQL, DBMS.ORACLE, DBMS.SQLITE):     # Note: cases with Unicode code points (e.g. http://www.postgresqltutorial.com/postgresql-ascii/)
+                    # Note: UNICODE() (i.e. ASCW() on Microsoft Access) returns either a code point or a (single) UTF-16 code unit (cf. joinSurrogates())
+                    retVal = _unichr(value)
+                elif Backend.getIdentifiedDbms() in (DBMS.PGSQL, DBMS.SQLITE, DBMS.DB2, DBMS.PRESTO, DBMS.H2, DBMS.HSQLDB, DBMS.DERBY, DBMS.MONETDB, DBMS.VERTICA, DBMS.SPANNER, DBMS.CRATEDB, DBMS.CLICKHOUSE, DBMS.MIMERSQL, DBMS.RAIMA, DBMS.HANA, DBMS.FIREBIRD, DBMS.MAXDB):     # Note: cases with Unicode code points (e.g. https://web.archive.org/web/20220128025348/https://www.postgresqltutorial.com/postgresql-ascii/); Spanner via TO_CODE_POINTS
                     retVal = _unichr(value)
                 else:
                     retVal = getUnicode(raw, conf.encoding)
@@ -3863,6 +4335,21 @@ def decodeIntToUnicode(value):
             retVal = INFERENCE_UNKNOWN_CHAR
 
     return retVal
+
+def joinSurrogates(value):
+    """
+    Joins UTF-16 surrogate pairs (e.g. as SUBSTRING() on Microsoft SQL Server returns them one by one)
+
+    >>> joinSurrogates(u"a" + _unichr(0xD83D) + _unichr(0xDE00)) == u"a\\U0001f600"
+    True
+    >>> joinSurrogates("foobar") == "foobar"
+    True
+    """
+
+    if isinstance(value, six.text_type):
+        value = re.sub(u"[\ud800-\udbff][\udc00-\udfff]", lambda match: struct.pack("<HH", *(ord(_) for _ in match.group(0))).decode("utf-16-le"), value)
+
+    return value
 
 def getDaysFromLastUpdate():
     """
@@ -3877,6 +4364,121 @@ def getDaysFromLastUpdate():
 
     return int(time.time() - os.path.getmtime(paths.SQLMAP_SETTINGS_PATH)) // (3600 * 24)
 
+def pythonBuildInfo():
+    """
+    Returns markers of non-default interpreter builds/modes (e.g. free-threading, JIT)
+
+    >>> isinstance(pythonBuildInfo(), str)
+    True
+    """
+
+    import sysconfig
+
+    retVal = []
+
+    # Note: free-threading builds compile in their own GC and deferred reference counting (e.g. https://github.com/python/cpython/issues/160682, where a still
+    # running function gets collected), both of which stay in play even when the GIL itself got re-enabled in runtime, hence checking the build and not only the state
+    try:
+        if sysconfig.get_config_var("Py_GIL_DISABLED"):
+            retVal.append("free-threading" if not sys._is_gil_enabled() else "free-threading with GIL")
+    except:
+        pass
+
+    try:
+        if sys._jit.is_enabled():
+            retVal.append("JIT")
+    except:
+        if sys.version_info >= (3, 13) and os.getenv("PYTHON_JIT") == '1':
+            retVal.append("JIT")
+
+    return ", ".join(retVal)
+
+def getCpuInfo():
+    """
+    Returns CPU identification (e.g. 'Intel(R) Core(TM) i9-13900K (GenuineIntel Family 6 Model 183 Stepping 1, microcode 0x12b)')
+
+    >>> isinstance(getCpuInfo(), str)
+    True
+    """
+
+    retVal = None
+
+    try:
+        if os.path.isfile("/proc/cpuinfo"):
+            with open("/proc/cpuinfo") as f:
+                fields = dict(re.findall(r"(?m)^([^\t:\n]+?)\s*:\s*(.*)$", f.read().split("\n\n")[0]))
+            if "cpu family" in fields:
+                retVal = "%s (%s Family %s Model %s Stepping %s%s)" % (fields.get("model name"), fields.get("vendor_id"), fields["cpu family"], fields.get("model"), fields.get("stepping"), (", microcode %s" % fields["microcode"]) if "microcode" in fields else "")
+            else:
+                retVal = fields.get("model name") or fields.get("Hardware") or fields.get("Processor")
+    except:
+        pass
+
+    return str(retVal or platform.processor() or platform.machine() or "unknown")
+
+def checkBytecode(tb=None):
+    """
+    Checks whether bytecode of functions from the (current) traceback corresponds to their source code. Python does not verify the content of
+    .pyc files, while damaged bytecode (e.g. faulty disk or RAM) raises exceptions which the source code can't produce
+
+    >>> checkBytecode()
+    """
+
+    retVal = []
+    tb = tb or sys.exc_info()[2]
+
+    def _find(code, wanted):
+        if (code.co_name, code.co_firstlineno, code.co_varnames) == (wanted.co_name, wanted.co_firstlineno, wanted.co_varnames):
+            return code
+
+        for const in code.co_consts:
+            if isinstance(const, type(code)):
+                found = _find(const, wanted)
+                if found:
+                    return found
+
+    def _diff(first, second):
+        first, second = bytearray(first), bytearray(second)
+        if len(first) != len(second):
+            return "length %d->%d" % (len(first), len(second))
+        return ", ".join("%d:0x%02x->0x%02x" % (i, first[i], second[i]) for i in xrange(len(first)) if first[i] != second[i])
+
+    seen = set()
+    while tb:
+        code, tb = tb.tb_frame.f_code, tb.tb_next
+
+        if code in seen:
+            continue
+
+        seen.add(code)
+
+        try:
+            with open(code.co_filename, "rb") as f:
+                original = _find(compile(f.read(), code.co_filename, "exec", 0, True), code)
+
+            if original is None:
+                continue
+
+            difference = _diff(original.co_code, code.co_code)
+            if difference:
+                cached = None
+
+                try:
+                    import importlib.util
+                    import marshal
+
+                    with open(importlib.util.cache_from_source(code.co_filename), "rb") as f:
+                        cached = _find(marshal.loads(f.read()[16:]), code)
+                except:
+                    pass
+
+                location = "unknown" if cached is None else ("memory" if cached.co_code == original.co_code else "disk")
+                retVal.append("%s in %s (%s; %s)" % (code.co_name, os.path.basename(code.co_filename), location, difference[:100]))
+        except:
+            pass
+
+    return "; ".join(retVal) or None
+
 def unhandledExceptionMessage():
     """
     Returns detailed message about occurred unhandled exception
@@ -3885,16 +4487,23 @@ def unhandledExceptionMessage():
     True
     """
 
+    from lib.core.revision import getRevisionNumber      # Note: not in the header because of the circular import
+
+    revision = getRevisionNumber()
+    buildInfo = pythonBuildInfo()
+
     errMsg = "unhandled exception occurred in %s. It is recommended to retry your " % VERSION_STRING
-    errMsg += "run with the latest development version from official GitHub "
+    errMsg += "run with the latest development version from the official GitHub "
     errMsg += "repository at '%s'. If the exception persists, please open a new issue " % GIT_PAGE
     errMsg += "at '%s' " % ISSUES_PAGE
     errMsg += "with the following text and any other information required to "
     errMsg += "reproduce the bug. Developers will try to reproduce the bug, fix it accordingly "
     errMsg += "and get back to you\n"
-    errMsg += "Running version: %s\n" % VERSION_STRING[VERSION_STRING.find('/') + 1:]
-    errMsg += "Python version: %s\n" % PYVERSION
+    errMsg += "Running version: %s%s\n" % (VERSION_STRING[VERSION_STRING.find('/') + 1:], (" (%s)" % revision) if revision else "")
+    errMsg += "Python version: %s%s\n" % (PYVERSION, (" (%s)" % buildInfo) if buildInfo else "")
     errMsg += "Operating system: %s\n" % platform.platform()
+    errMsg += "CPU: %s\n" % getCpuInfo()
+    errMsg += "Bytecode: %s\n" % (checkBytecode() or "intact")
     errMsg += "Command line: %s\n" % re.sub(r".+?\bsqlmap\.py\b", "sqlmap.py", getUnicode(" ".join(sys.argv), encoding=getattr(sys.stdin, "encoding", None)))
     errMsg += "Technique: %s\n" % (enumValueToNameLookup(PAYLOAD.TECHNIQUE, getTechnique()) if getTechnique() is not None else ("DIRECT" if conf.get("direct") else None))
     errMsg += "Back-end DBMS:"
@@ -3912,7 +4521,7 @@ def unhandledExceptionMessage():
 
 def getLatestRevision():
     """
-    Retrieves latest revision from the offical repository
+    Retrieves latest revision from the official repository
     """
 
     retVal = None
@@ -3974,7 +4583,7 @@ def createGithubIssue(errMsg, excMsg):
 
     msg = "\ndo you want to automatically create a new (anonymized) issue "
     msg += "with the unhandled exception information at "
-    msg += "the official Github repository? [y/N] "
+    msg += "the official GitHub repository? [y/N] "
     try:
         choice = readInput(msg, default='N', checkBatch=False, boolean=True)
     except:
@@ -3992,17 +4601,18 @@ def createGithubIssue(errMsg, excMsg):
             duplicate = _["total_count"] > 0
             closed = duplicate and _["items"][0]["state"] == "closed"
             if duplicate:
-                warnMsg = "issue seems to be already reported"
+                warnMsg = "issue seems to have already been reported"
                 if closed:
                     warnMsg += " and resolved. Please update to the latest "
-                    warnMsg += "development version from official GitHub repository at '%s'" % GIT_PAGE
+                    warnMsg += "development version from the official GitHub repository at '%s'" % GIT_PAGE
                 logger.warning(warnMsg)
                 return
         except:
             pass
 
         data = {"title": "Unhandled exception (#%s)" % key, "body": "```%s\n```\n```\n%s```" % (errMsg, excMsg)}
-        req = _urllib.request.Request(url="https://api.github.com/repos/sqlmapproject/sqlmap/issues", data=getBytes(json.dumps(data)), headers={HTTP_HEADER.AUTHORIZATION: "token %s" % decodeBase64(GITHUB_REPORT_OAUTH_TOKEN, binary=False), HTTP_HEADER.USER_AGENT: fetchRandomAgent()})
+        token = getText(zlib.decompress(decodeBase64(GITHUB_REPORT_PAT_TOKEN[::-1], binary=True))[0::2][::-1])
+        req = _urllib.request.Request(url="https://api.github.com/repos/sqlmapproject/sqlmap/issues", data=getBytes(json.dumps(data)), headers={HTTP_HEADER.AUTHORIZATION: "token %s" % token, HTTP_HEADER.USER_AGENT: fetchRandomAgent()})
 
         try:
             content = getText(_urllib.request.urlopen(req).read())
@@ -4012,16 +4622,16 @@ def createGithubIssue(errMsg, excMsg):
 
         issueUrl = re.search(r"https://github.com/sqlmapproject/sqlmap/issues/\d+", content or "")
         if issueUrl:
-            infoMsg = "created Github issue can been found at the address '%s'" % issueUrl.group(0)
+            infoMsg = "created GitHub issue can be found at the address '%s'" % issueUrl.group(0)
             logger.info(infoMsg)
 
             try:
-                with openFile(paths.GITHUB_HISTORY, "a+b") as f:
+                with openFile(paths.GITHUB_HISTORY, "a+") as f:
                     f.write("%s\n" % key)
             except:
                 pass
         else:
-            warnMsg = "something went wrong while creating a Github issue"
+            warnMsg = "something went wrong while creating a GitHub issue"
             if _excMsg:
                 warnMsg += " ('%s')" % _excMsg
             if "Unauthorized" in warnMsg:
@@ -4105,20 +4715,31 @@ def intersect(containerA, containerB, lowerCase=False):
 def decodeStringEscape(value):
     """
     Decodes escaped string values (e.g. "\\t" -> "\t")
+
+    >>> decodeStringEscape("a" + chr(92) + "tb") == "a" + chr(9) + "b"
+    True
+    >>> decodeStringEscape(chr(92) + chr(0)) == chr(92) + chr(0)    # a NUL in the data must be preserved, not rewritten to a backslash
+    True
     """
 
     retVal = value
 
     if value and '\\' in value:
-        charset = "\\%s" % string.whitespace.replace(" ", "")
-        for _ in charset:
-            retVal = retVal.replace(repr(_).strip("'"), _)
+        # Note: single left-to-right pass so an escaped backslash ('\\\\') shields the next char
+        # (a literal '\\n' stays '\\n', not a newline) WITHOUT a sentinel that could collide with a
+        # pre-existing byte (e.g. a NUL in the data) and get rewritten on restore
+        _mapping = dict((repr(_).strip("'"), _) for _ in string.whitespace.replace(" ", ""))
+        _mapping["\\\\"] = "\\"
+        retVal = re.sub("|".join(re.escape(_) for _ in ["\\\\"] + list(_mapping)), lambda match: _mapping[match.group(0)], retVal)
 
     return retVal
 
 def encodeStringEscape(value):
     """
     Encodes escaped string values (e.g. "\t" -> "\\t")
+
+    >>> encodeStringEscape("a" + chr(9) + "b") == "a" + chr(92) + "tb"
+    True
     """
 
     retVal = value
@@ -4148,13 +4769,25 @@ def removeReflectiveValues(content, payload, suppressWarning=False):
             payload = getUnicode(urldecode(payload.replace(PAYLOAD_DELIMITER, ""), convall=True))
             regex = _(filterStringValue(payload, r"[A-Za-z0-9]", encodeStringEscape(REFLECTED_REPLACEMENT_REGEX)))
 
-            if regex != payload:
-                if all(part.lower() in content.lower() for part in filterNone(regex.split(REFLECTED_REPLACEMENT_REGEX))[1:]):  # fast optimization check
+            # NOTE: special case when part of the result shares the same output as the payload (e.g. ?id=1... and "sqlmap/1.0-dev (https://sqlmap.org)")
+            # NOTE: (non-encoded) payload being reflected holds those same delimiters
+            preserve = firstNotNone(*(_ for _ in re.findall(r"%s.+?%s" % (kb.chars.start, kb.chars.stop), content) if _ not in payload))
+            if preserve:
+                content = content.replace(preserve, REPLACEMENT_MARKER)
+
+            if regex not in (payload, REFLECTED_REPLACEMENT_REGEX):  # Note: payload without a single alphanumeric character (e.g. '*') would match everything
+                lowered = content.lower()
+                if all(part.lower() in lowered for part in filterNone(regex.split(REFLECTED_REPLACEMENT_REGEX))[1:]):  # fast optimization check
                     parts = regex.split(REFLECTED_REPLACEMENT_REGEX)
 
                     # Note: naive approach
                     retVal = content.replace(payload, REFLECTED_VALUE_MARKER)
-                    retVal = retVal.replace(re.sub(r"\A\w+", "", payload), REFLECTED_VALUE_MARKER)
+
+                    # Note: guard against an empty needle (payload composed solely of word chars), as
+                    # str.replace("", X) would insert X between every character and explode the page
+                    _stripped = re.sub(r"\A\w+", "", payload)
+                    if _stripped:
+                        retVal = retVal.replace(_stripped, REFLECTED_VALUE_MARKER)
 
                     if len(parts) > REFLECTED_MAX_REGEX_PARTS:  # preventing CPU hogs
                         regex = _("%s%s%s" % (REFLECTED_REPLACEMENT_REGEX.join(parts[:REFLECTED_MAX_REGEX_PARTS // 2]), REFLECTED_REPLACEMENT_REGEX, REFLECTED_REPLACEMENT_REGEX.join(parts[-REFLECTED_MAX_REGEX_PARTS // 2:])))
@@ -4202,12 +4835,12 @@ def removeReflectiveValues(content, payload, suppressWarning=False):
                 if retVal != content:
                     kb.reflectiveCounters[REFLECTIVE_COUNTER.HIT] += 1
                     if not suppressWarning:
-                        warnMsg = "reflective value(s) found and filtering out"
+                        warnMsg = "reflective value(s) found and filtered out"
                         singleTimeWarnMessage(warnMsg)
 
                     if re.search(r"(?i)FRAME[^>]+src=[^>]*%s" % REFLECTED_VALUE_MARKER, retVal):
                         warnMsg = "frames detected containing attacked parameter values. Please be sure to "
-                        warnMsg += "test those separately in case that attack on this page fails"
+                        warnMsg += "test those separately in case the attack on this page fails"
                         singleTimeWarnMessage(warnMsg)
 
                 elif not kb.testMode and not kb.reflectiveCounters[REFLECTIVE_COUNTER.HIT]:
@@ -4217,6 +4850,9 @@ def removeReflectiveValues(content, payload, suppressWarning=False):
                         if not suppressWarning:
                             debugMsg = "turning off reflection removal mechanism (for optimization purposes)"
                             logger.debug(debugMsg)
+
+            if preserve and retVal:
+                retVal = retVal.replace(REPLACEMENT_MARKER, preserve)
 
     except (MemoryError, SystemError):
         kb.reflectiveMechanism = False
@@ -4230,7 +4866,7 @@ def normalizeUnicode(value, charset=string.printable[:string.printable.find(' ')
     """
     Does an ASCII normalization of unicode strings
 
-    # Reference: http://www.peterbe.com/plog/unicode-to-ascii
+    # Reference: https://www.peterbe.com/plog/unicode-to-ascii
 
     >>> normalizeUnicode(u'\\u0161u\\u0107uraj') == u'sucuraj'
     True
@@ -4246,11 +4882,80 @@ def normalizeUnicode(value, charset=string.printable[:string.printable.find(' ')
 
     return retVal
 
+def encodeIdentificator(name, quote):
+    """
+    Replaces special characters inside of SQL identificator name (to be put inside given quotes) with markers
+
+    >>> getText(encodeIdentificator("Price (USD)", '"'))
+    'Price __ORD_28__USD__ORD_29__'
+    >>> getText(decodeIdentificator(encodeIdentificator("Price (USD)", '"'), '"'))
+    'Price (USD)'
+    """
+
+    return re.sub(IDENTIFICATOR_CHAR_REGEX, lambda match: (IDENTIFICATOR_CHAR_MARKER % ord(match.group(0))) * (2 if match.group(0) == quote else 1), name)
+
+def decodeIdentificator(value, quote=None):
+    """
+    Restores special characters replaced with markers by encodeIdentificator()
+    Note: (escaped) quotes stay doubled if argument quote is not provided (i.e. SQL form), while markers for control
+          (and invalid) characters are left intact as those could only come from a (malicious) target
+
+    >>> getText(decodeIdentificator("a__ORD_1B__b__ORD_FFFFFFFF__c__ORD_9B__"))
+    'a__ORD_1B__b__ORD_FFFFFFFF__c__ORD_9B__'
+    """
+
+    retVal = value
+
+    if retVal and IDENTIFICATOR_CHAR_MARKER[:6] in retVal:
+        if quote:
+            _ = IDENTIFICATOR_CHAR_MARKER % ord(quote)
+            retVal = retVal.replace(_ * 2, _)
+
+        def _(match):
+            value = int(match.group(1), 16)
+            return match.group(0) if value < 32 or 127 <= value < 160 or value > sys.maxunicode else _unichr(value)
+
+        retVal = re.sub(IDENTIFICATOR_CHAR_MARKER_REGEX, _, retVal)
+
+    return retVal
+
+def foldIdentificatorCase(names):
+    """
+    Returns user provided (comma separated) SQL identificator name(s) having the same letter case as stored by the back-end DBMS
+    Note: quoted ones are taken literally, while names coming from the back-end DBMS itself must not go through this function
+
+    >>> pushValue(kb.forcedDbms)
+    >>> kb.forcedDbms = DBMS.ORACLE
+    >>> getText(foldIdentificatorCase('users,"userLogs"'))
+    'USERS,"userLogs"'
+    >>> getText(foldIdentificatorCase('users, Order Items'))
+    'USERS, Order Items'
+    >>> kb.forcedDbms = DBMS.MYSQL
+    >>> getText(foldIdentificatorCase('users'))
+    'users'
+    >>> kb.forcedDbms = popValue()
+    """
+
+    retVal = names
+
+    if names:
+        def _(match):
+            if match.group(1):
+                quote = ']' if match.group(1)[0] == '[' else match.group(1)[0]
+                return match.group(0) if any((conf.noEscape, conf.unsafeNaming, IDENTIFICATOR_CHAR_MARKER[:6] in match.group(1))) else safeSQLIdentificatorNaming(match.group(1)[1:-1].replace(quote * 2, quote))
+            else:
+                # Note: names with a space or a hyphen are always created as quoted ones (i.e. in their original letter case)
+                return match.group(0).upper() if Backend.getIdentifiedDbms() in UPPER_CASE_DBMSES and not re.search(r"[\s-]", match.group(0)) else match.group(0)
+
+        retVal = re.sub(r"(?s)(?<![^,.\s])(\"(?:[^\"]|\"\")+\"|`(?:[^`]|``)+`|\[(?:[^\]]|\]\])+\])(?![^,.\s])|[^,.\s]+(?:[^\S\r\n]+[^,.\s\"`\[]+)*|[,.\s]+", _, names)
+
+    return retVal
+
 def safeSQLIdentificatorNaming(name, isTable=False):
     """
     Returns a safe representation of SQL identificator name (internal data format)
 
-    # Reference: http://stackoverflow.com/questions/954884/what-special-characters-are-allowed-in-t-sql-column-retVal
+    # Reference: https://stackoverflow.com/questions/954884/what-special-characters-are-allowed-in-t-sql-column-retVal
 
     >>> pushValue(kb.forcedDbms)
     >>> kb.forcedDbms = DBMS.MSSQL
@@ -4258,7 +4963,10 @@ def safeSQLIdentificatorNaming(name, isTable=False):
     '[begin]'
     >>> getText(safeSQLIdentificatorNaming("foobar"))
     'foobar'
-    >>> kb.forceDbms = popValue()
+    >>> kb.forcedDbms = DBMS.FIREBIRD
+    >>> getText(safeSQLIdentificatorNaming("foo bar"))
+    '"foo bar"'
+    >>> kb.forcedDbms = popValue()
     """
 
     retVal = name
@@ -4267,35 +4975,47 @@ def safeSQLIdentificatorNaming(name, isTable=False):
         return retVal
 
     if isinstance(name, six.string_types):
-        retVal = getUnicode(name)
-        _ = isTable and Backend.getIdentifiedDbms() in (DBMS.MSSQL, DBMS.SYBASE)
+        retVal = getUnicode(name).replace("\\\\", "\\")   # Note: retrieved names are safe encoded (e.g. 'CORP\\john' for Microsoft SQL Server's schema 'CORP\john')
+        # Resolve the identified DBMS once; it is invariant within this call and
+        # Backend.getIdentifiedDbms() (which scans DBMS_DICT) was otherwise
+        # re-evaluated several times below.
+        dbms = Backend.getIdentifiedDbms()
+        _ = isTable and dbms in (DBMS.MSSQL, DBMS.SYBASE)
 
         if _:
             retVal = re.sub(r"(?i)\A\[?%s\]?\." % DEFAULT_MSSQL_SCHEMA, "%s." % DEFAULT_MSSQL_SCHEMA, retVal)
 
+            if not conf.noEscape and ".." not in retVal:    # Note: e.g. master..sysdatabases
+                # Note: each part has to be quoted on its own (e.g. dbo.[order]), while table name itself can contain a dot (e.g. dbo.[foo.bar])
+                parts = list(re.search(r"(?s)\A(?:(\[[^\]]*\]|[^.\[\]]+)\.)?(.*)\Z", retVal).groups())
+                for i in xrange(len(parts)):
+                    if parts[i]:
+                        parts[i] = decodeIdentificator(re.sub(r"(?s)\A\[(.*)\]\Z", r"\1", parts[i]), ']')
+                        if re.search(r"\A[\d$]|[^\w@$]", parts[i], re.U) or parts[i].upper() in kb.keywords:
+                            parts[i] = "[%s]" % encodeIdentificator(parts[i], ']')
+                retVal = '.'.join(filterNone(parts))
+
         # Note: SQL 92 has restrictions for identifiers starting with underscore (e.g. http://www.frontbase.com/documentation/FBUsers_4.pdf)
-        if retVal.upper() in kb.keywords or (not isTable and (retVal or " ")[0] == '_') or (retVal or " ")[0].isdigit() or not re.match(r"\A[A-Za-z0-9_@%s\$]+\Z" % ('.' if _ else ""), retVal):  # MsSQL is the only DBMS where we automatically prepend schema to table name (dot is normal)
+        # Note: column named like a part of "SELECT" (e.g. 'S') has to be quoted, as otherwise (textual) replacing of fields inside the query hits the "SELECT" itself
+        ambiguous = not isTable and retVal != "" and re.sub(r"\A\[(.*)\]\Z", r"\1", retVal) in "SELECT"
+
+        if _:
+            pass
+        elif ambiguous or (dbms == DBMS.ACCESS and (isTable or retVal.upper() in ("EQV", "IMP", "YES"))) or retVal.upper() in kb.keywords or (not isTable and (retVal or " ")[0] == '_') or (retVal or " ")[0].isdigit() or not re.match(r"\A[A-Za-z0-9_@][A-Za-z0-9_@\$]*\Z", retVal) or ('@' in retVal and dbms not in (DBMS.MSSQL, DBMS.SYBASE, DBMS.ORACLE, DBMS.DB2)) or (dbms in (DBMS.PGSQL, DBMS.MONETDB, DBMS.CRATEDB) and retVal != retVal.lower()) or (dbms in UPPER_CASE_DBMSES and retVal != retVal.upper() and METADB_SUFFIX not in retVal):  # Note: some DBMSes fold unquoted names to lowercase or uppercase (e.g. "OrderItem"), while Microsoft Access has lots of specific keywords usable (only) as quoted table names (e.g. PASSWORD, IMAGE or COUNTER)
             if not conf.noEscape:
                 retVal = unsafeSQLIdentificatorNaming(retVal)
 
-                if Backend.getIdentifiedDbms() in (DBMS.MYSQL, DBMS.ACCESS, DBMS.CUBRID, DBMS.SQLITE):  # Note: in SQLite double-quotes are treated as string if column/identifier is non-existent (e.g. SELECT "foobar" FROM users)
-                    retVal = "`%s`" % retVal
-                elif Backend.getIdentifiedDbms() in (DBMS.PGSQL, DBMS.DB2, DBMS.HSQLDB, DBMS.H2, DBMS.INFORMIX, DBMS.MONETDB, DBMS.VERTICA, DBMS.MCKOI, DBMS.PRESTO, DBMS.CRATEDB, DBMS.CACHE, DBMS.EXTREMEDB, DBMS.FRONTBASE, DBMS.RAIMA, DBMS.VIRTUOSO):
-                    retVal = "\"%s\"" % retVal
-                elif Backend.getIdentifiedDbms() in (DBMS.ORACLE, DBMS.ALTIBASE, DBMS.MIMERSQL):
-                    retVal = "\"%s\"" % retVal.upper()
-                elif Backend.getIdentifiedDbms() in (DBMS.MSSQL, DBMS.SYBASE):
-                    if isTable:
-                        parts = retVal.split('.', 1)
-                        for i in xrange(len(parts)):
-                            if parts[i] and (re.search(r"\A\d|[^\w]", parts[i], re.U) or parts[i].upper() in kb.keywords):
-                                parts[i] = "[%s]" % parts[i]
-                        retVal = '.'.join(parts)
-                    else:
-                        if re.search(r"\A\d|[^\w]", retVal, re.U) or retVal.upper() in kb.keywords:
-                            retVal = "[%s]" % retVal
+                if dbms == DBMS.INFORMIX and re.match(r"\A[A-Za-z_][A-Za-z0-9_\$]*\Z", retVal):   # Note: double-quotes are (by default) used for strings, while keywords can be used as identifiers
+                    pass
+                elif dbms in (DBMS.MYSQL, DBMS.ACCESS, DBMS.CUBRID, DBMS.SQLITE, DBMS.SPANNER, DBMS.CLICKHOUSE):  # Note: in SQLite double-quotes are treated as string if column/identifier is non-existent (e.g. SELECT "foobar" FROM users)
+                    retVal = "`%s`" % encodeIdentificator(retVal, '`')
+                elif dbms in (DBMS.PGSQL, DBMS.DB2, DBMS.HSQLDB, DBMS.H2, DBMS.INFORMIX, DBMS.MONETDB, DBMS.VERTICA, DBMS.MCKOI, DBMS.PRESTO, DBMS.CRATEDB, DBMS.CACHE, DBMS.EXTREMEDB, DBMS.FRONTBASE, DBMS.RAIMA, DBMS.VIRTUOSO, DBMS.SNOWFLAKE, DBMS.FIREBIRD, DBMS.DERBY, DBMS.MAXDB, DBMS.ORACLE, DBMS.ALTIBASE, DBMS.MIMERSQL, DBMS.HANA):
+                    retVal = "\"%s\"" % encodeIdentificator(retVal, '"')
+                elif dbms in (DBMS.MSSQL, DBMS.SYBASE):
+                    if ambiguous or re.search(r"\A\d|[^\w]", retVal, re.U) or retVal.upper() in kb.keywords:
+                        retVal = "[%s]" % encodeIdentificator(retVal, ']')
 
-        if _ and DEFAULT_MSSQL_SCHEMA not in retVal and '.' not in re.sub(r"\[[^]]+\]", "", retVal):
+        if _ and '.' not in re.sub(r"\[[^]]+\]", "", retVal):
             if (conf.db or "").lower() != "information_schema":     # NOTE: https://github.com/sqlmapproject/sqlmap/issues/5192
                 retVal = "%s.%s" % (DEFAULT_MSSQL_SCHEMA, retVal)
 
@@ -4311,23 +5031,24 @@ def unsafeSQLIdentificatorNaming(name):
     'begin'
     >>> getText(unsafeSQLIdentificatorNaming("foobar"))
     'foobar'
-    >>> kb.forceDbms = popValue()
+    >>> kb.forcedDbms = popValue()
     """
 
     retVal = name
 
     if isinstance(name, six.string_types):
-        if Backend.getIdentifiedDbms() in (DBMS.MYSQL, DBMS.ACCESS, DBMS.CUBRID, DBMS.SQLITE):
-            retVal = name.replace("`", "")
-        elif Backend.getIdentifiedDbms() in (DBMS.PGSQL, DBMS.DB2, DBMS.HSQLDB, DBMS.H2, DBMS.INFORMIX, DBMS.MONETDB, DBMS.VERTICA, DBMS.MCKOI, DBMS.PRESTO, DBMS.CRATEDB, DBMS.CACHE, DBMS.EXTREMEDB, DBMS.FRONTBASE, DBMS.RAIMA, DBMS.VIRTUOSO):
-            retVal = name.replace("\"", "")
-        elif Backend.getIdentifiedDbms() in (DBMS.ORACLE, DBMS.ALTIBASE, DBMS.MIMERSQL):
-            retVal = name.replace("\"", "").upper()
-        elif Backend.getIdentifiedDbms() in (DBMS.MSSQL, DBMS.SYBASE):
-            retVal = name.replace("[", "").replace("]", "")
+        # Resolve the identified DBMS once; it is invariant within this call, and
+        # Backend.getIdentifiedDbms() is not cheap (it scans DBMS_DICT). Previously
+        # it was re-evaluated up to five times per call.
+        dbms = Backend.getIdentifiedDbms()
 
-        if Backend.getIdentifiedDbms() in (DBMS.MSSQL, DBMS.SYBASE):
-            retVal = re.sub(r"(?i)\A\[?%s\]?\." % DEFAULT_MSSQL_SCHEMA, "", retVal)
+        if dbms in (DBMS.MYSQL, DBMS.ACCESS, DBMS.CUBRID, DBMS.SQLITE, DBMS.SPANNER, DBMS.CLICKHOUSE):
+            retVal = decodeIdentificator(re.sub(r"(?s)\A`(.*)`\Z", r"\1", name), '`')
+        elif dbms in (DBMS.PGSQL, DBMS.DB2, DBMS.HSQLDB, DBMS.H2, DBMS.INFORMIX, DBMS.MONETDB, DBMS.VERTICA, DBMS.MCKOI, DBMS.PRESTO, DBMS.CRATEDB, DBMS.CACHE, DBMS.EXTREMEDB, DBMS.FRONTBASE, DBMS.RAIMA, DBMS.VIRTUOSO, DBMS.SNOWFLAKE, DBMS.FIREBIRD, DBMS.DERBY, DBMS.MAXDB, DBMS.ORACLE, DBMS.ALTIBASE, DBMS.MIMERSQL, DBMS.HANA):
+            retVal = decodeIdentificator(re.sub(r"(?s)\A\"(.*)\"\Z", r"\1", name), '"')
+        elif dbms in (DBMS.MSSQL, DBMS.SYBASE):
+            retVal = re.sub(r"(\A|\.)\[([^\[\]]*)\](?=\.|\Z)", r"\1\2", name)
+            retVal = decodeIdentificator(re.sub(r"(?i)\A%s\." % DEFAULT_MSSQL_SCHEMA, "", retVal), ']')
 
     return retVal
 
@@ -4398,7 +5119,7 @@ def expandMnemonics(mnemonics, parser, args):
     for mnemonic in (mnemonics or "").split(','):
         found = None
         name = mnemonic.split('=')[0].replace('-', "").strip()
-        value = mnemonic.split('=')[1] if len(mnemonic.split('=')) > 1 else None
+        value = mnemonic.split('=', 1)[1] if '=' in mnemonic else None
         pointer = head
 
         for char in name:
@@ -4426,19 +5147,19 @@ def expandMnemonics(mnemonics, parser, args):
                 logger.warning(warnMsg)
             elif name in options:
                 found = name
-                debugMsg = "mnemonic '%s' resolved to %s). " % (name, found)
+                debugMsg = "mnemonic '%s' resolved to '%s'" % (name, found)
                 logger.debug(debugMsg)
             else:
                 found = sorted(options.keys(), key=len)[0]
                 warnMsg = "detected ambiguity (mnemonic '%s' can be resolved to any of: %s). " % (name, ", ".join("'%s'" % key for key in options))
-                warnMsg += "Resolved to shortest of those ('%s')" % found
+                warnMsg += "Resolved to the shortest of those ('%s')" % found
                 logger.warning(warnMsg)
 
             if found:
                 found = options[found]
         else:
             found = pointer.current[0]
-            debugMsg = "mnemonic '%s' resolved to %s). " % (name, found)
+            debugMsg = "mnemonic '%s' resolved to '%s'" % (name, found)
             logger.debug(debugMsg)
 
         if found:
@@ -4459,20 +5180,26 @@ def safeCSValue(value):
     """
     Returns value safe for CSV dumping
 
-    # Reference: http://tools.ietf.org/html/rfc4180
+    # Reference: https://tools.ietf.org/html/rfc4180
 
     >>> safeCSValue('foo, bar')
     '"foo, bar"'
     >>> safeCSValue('foobar')
     'foobar'
+    >>> safeCSValue('foo\\rbar')
+    '"foo\\rbar"'
+    >>> safeCSValue('foo"bar') == '"foo""bar"'
+    True
     """
 
     retVal = value
 
+    # Note: always RFC-4180 escape a value that contains the delimiter, a quote or a newline; an
+    # earlier "skip if it already begins and ends with a quote" heuristic corrupted cells whose
+    # content legitimately starts and ends with '"' (e.g. '"a","b"' or a lone '"')
     if retVal and isinstance(retVal, six.string_types):
-        if not (retVal[0] == retVal[-1] == '"'):
-            if any(_ in retVal for _ in (conf.get("csvDel", defaults.csvDel), '"', '\n')):
-                retVal = '"%s"' % retVal.replace('"', '""')
+        if any(_ in retVal for _ in (conf.get("csvDel", defaults.csvDel), '"', '\n', '\r')):
+            retVal = '"%s"' % retVal.replace('"', '""')
 
     return retVal
 
@@ -4504,34 +5231,36 @@ def randomizeParameterValue(value):
 
     retVal = value
 
-    value = re.sub(r"%[0-9a-fA-F]{2}", "", value)
-
-    for match in re.finditer(r"[A-Z]+", value):
+    def _replace_upper(match):
+        original = match.group()
         while True:
-            original = match.group()
-            candidate = randomStr(len(match.group())).upper()
-            if original != candidate:
-                break
+            candidate = randomStr(len(original)).upper()
+            if candidate != original:
+                return candidate
 
-        retVal = retVal.replace(original, candidate)
-
-    for match in re.finditer(r"[a-z]+", value):
+    def _replace_lower(match):
+        original = match.group()
         while True:
-            original = match.group()
-            candidate = randomStr(len(match.group())).lower()
-            if original != candidate:
-                break
+            candidate = randomStr(len(original)).lower()
+            if candidate != original:
+                return candidate
 
-        retVal = retVal.replace(original, candidate)
-
-    for match in re.finditer(r"[0-9]+", value):
+    def _replace_digit(match):
+        original = match.group()
         while True:
-            original = match.group()
-            candidate = str(randomInt(len(match.group())))
-            if original != candidate:
-                break
+            candidate = str(randomInt(len(original)))
+            if candidate != original:
+                return candidate
 
-        retVal = retVal.replace(original, candidate)
+    def _randomize(segment):
+        segment = re.sub(r"[A-Z]+", _replace_upper, segment)
+        segment = re.sub(r"[a-z]+", _replace_lower, segment)
+        segment = re.sub(r"[0-9]+", _replace_digit, segment)
+        return segment
+
+    # Note: keep %XX percent-encoded bytes verbatim and randomize only the surrounding characters;
+    # deleting (or randomizing) the %XX would change the value's decoded content and byte length
+    retVal = "".join(part if re.match(r"\A%[0-9a-fA-F]{2}\Z", part) else _randomize(part) for part in re.split(r"(%[0-9a-fA-F]{2})", retVal))
 
     if re.match(r"\A[^@]+@.+\.[a-z]+\Z", value):
         parts = retVal.split('.')
@@ -4557,10 +5286,14 @@ def asciifyUrl(url, forceQuote=False):
 
     See also RFC 3987.
 
-    # Reference: http://blog.elsdoerfer.name/2008/12/12/opening-iris-in-python/
+    # Reference: https://web.archive.org/web/20230331191135/https://blog.elsdoerfer.name/2008/12/12/opening-iris-in-python/
 
     >>> asciifyUrl(u'http://www.\\u0161u\\u0107uraj.com')
     'http://www.xn--uuraj-gxa24d.com'
+    >>> asciifyUrl(u'http://[::1]:8080/caf\\u00e9')
+    'http://[::1]:8080/caf%C3%A9'
+    >>> asciifyUrl(u'http://www.example.com/caf\\u00e9%20bar')
+    'http://www.example.com/caf%C3%A9%20bar'
     """
 
     parts = _urllib.parse.urlsplit(url)
@@ -4591,8 +5324,8 @@ def asciifyUrl(url, forceQuote=False):
         # Triggers on non-ascii characters - another option would be:
         #     _urllib.parse.quote(s.replace('%', '')) != s.replace('%', '')
         # which would trigger on all %-characters, e.g. "&".
-        if getUnicode(s).encode("ascii", "replace") != s or forceQuote:
-            s = _urllib.parse.quote(getBytes(s), safe=safe)
+        if getUnicode(s).encode("ascii", "replace") != getBytes(s) or forceQuote:
+            s = _urllib.parse.quote(getBytes(s), safe=safe + "%")  # Note: keeping (already) percent-encoded parts intact (like browsers do)
         return s
 
     username = quote(parts.username, '')
@@ -4602,6 +5335,8 @@ def asciifyUrl(url, forceQuote=False):
 
     # put everything back together
     netloc = getText(hostname)
+    if ':' in netloc:  # Note: IPv6
+        netloc = "[%s]" % netloc
     if username or password:
         netloc = '@' + netloc
         if password:
@@ -4647,13 +5382,16 @@ def isAdminFromPrivileges(privileges):
 
     return retVal
 
-def findPageForms(content, url, raise_=False, addToTargets=False):
+def findPageForms(content, url, raiseException=False, addToTargets=False):
     """
-    Parses given page content for possible forms (Note: still not implemented for Python3)
+    Parses given page content for possible forms
 
     >>> findPageForms('<html><form action="/input.php" method="POST"><input type="text" name="id" value="1"><input type="submit" value="Submit"></form></html>', 'http://www.site.com') == set([('http://www.site.com/input.php', 'POST', 'id=1', None, None)])
     True
     """
+
+    from thirdparty.clientform.clientform import ParseError
+    from thirdparty.clientform.clientform import ParseResponse
 
     class _(six.StringIO, object):
         def __init__(self, content, url):
@@ -4665,13 +5403,13 @@ def findPageForms(content, url, raise_=False, addToTargets=False):
 
     if not content:
         errMsg = "can't parse forms as the page content appears to be blank"
-        if raise_:
+        if raiseException:
             raise SqlmapGenericException(errMsg)
         else:
             logger.debug(errMsg)
 
     forms = None
-    retVal = set()
+    retVal = OrderedSet()
     response = _(content, url)
 
     try:
@@ -4686,8 +5424,8 @@ def findPageForms(content, url, raise_=False, addToTargets=False):
                 try:
                     forms = ParseResponse(filtered, backwards_compat=False)
                 except:
-                    errMsg = "no success"
-                    if raise_:
+                    errMsg = "unable to parse forms from the filtered page content"
+                    if raiseException:
                         raise SqlmapGenericException(errMsg)
                     else:
                         logger.debug(errMsg)
@@ -4714,7 +5452,7 @@ def findPageForms(content, url, raise_=False, addToTargets=False):
         except (ValueError, TypeError) as ex:
             errMsg = "there has been a problem while "
             errMsg += "processing page forms ('%s')" % getSafeExString(ex)
-            if raise_:
+            if raiseException:
                 raise SqlmapGenericException(errMsg)
             else:
                 logger.debug(errMsg)
@@ -4745,18 +5483,34 @@ def findPageForms(content, url, raise_=False, addToTargets=False):
                 target = (url, method, data, conf.cookie, None)
                 retVal.add(target)
 
+    base = response.geturl()
+    match = re.search(r'(?i)<base[^>]+?href=["\'](?P<href>[^"\'>]+)', content or "")
+    if match:
+        try:
+            base = _urllib.parse.urljoin(base, htmlUnescape(match.group("href")))
+        except ValueError:
+            pass
+
     for match in re.finditer(r"\.post\(['\"]([^'\"]*)['\"],\s*\{([^}]*)\}", content):
-        url = _urllib.parse.urljoin(url, htmlUnescape(match.group(1)))
+        try:
+            url = _urllib.parse.urljoin(base, htmlUnescape(match.group(1)))
+        except ValueError:
+            continue
+
         data = ""
 
-        for name, value in re.findall(r"['\"]?(\w+)['\"]?\s*:\s*(['\"][^'\"]+)?", match.group(2)):
-            data += "%s=%s%s" % (name, value, DEFAULT_GET_POST_DELIMITER)
+        for name, value in re.findall(r"['\"]?(\w+)['\"]?\s*:\s*['\"]?([^'\",}]*)['\"]?", match.group(2)):
+            data += "%s=%s%s" % (name, value.strip(), DEFAULT_GET_POST_DELIMITER)
 
         data = data.rstrip(DEFAULT_GET_POST_DELIMITER)
         retVal.add((url, HTTPMETHOD.POST, data, conf.cookie, None))
 
-    for match in re.finditer(r"(?s)(\w+)\.open\(['\"]POST['\"],\s*['\"]([^'\"]+)['\"]\).*?\1\.send\(([^)]+)\)", content):
-        url = _urllib.parse.urljoin(url, htmlUnescape(match.group(2)))
+    for match in re.finditer(r"(?s)\b(\w+)\.open\(['\"]POST['\"],\s*['\"]([^'\"]+)['\"]\).*?\1\.send\(([^)]+)\)", content):
+        try:
+            url = _urllib.parse.urljoin(base, htmlUnescape(match.group(2)))
+        except ValueError:
+            continue
+
         data = match.group(3)
 
         data = re.sub(r"\s*\+\s*[^\s'\"]+|[^\s'\"]+\s*\+\s*", "", data)
@@ -4764,9 +5518,12 @@ def findPageForms(content, url, raise_=False, addToTargets=False):
         data = data.strip("['\"]")
         retVal.add((url, HTTPMETHOD.POST, data, conf.cookie, None))
 
+    # Note: same filtering for forms found inside scripts (e.g. jQuery's $.post(...)) as for regular ones
+    retVal = OrderedSet(_ for _ in retVal if not (conf.crawlExclude and re.search(conf.crawlExclude, _[0]) or conf.scope and not re.search(conf.scope, _[0], re.I) or not checkSameHost(response.geturl(), _[0])))
+
     if not retVal and not conf.crawlDepth:
         errMsg = "there were no forms found at the given target URL"
-        if raise_:
+        if raiseException:
             raise SqlmapGenericException(errMsg)
         else:
             logger.debug(errMsg)
@@ -4797,7 +5554,17 @@ def checkSameHost(*urls):
                 value = "http://%s" % value
             return value
 
-        return all(re.sub(r"(?i)\Awww\.", "", _urllib.parse.urlparse(_(url) or "").netloc.split(':')[0]) == re.sub(r"(?i)\Awww\.", "", _urllib.parse.urlparse(_(urls[0]) or "").netloc.split(':')[0]) for url in urls[1:])
+        first = _urllib.parse.urlparse(_(urls[0]) or "").hostname or ""
+        first = re.sub(r"(?i)\Awww\.", "", first)
+
+        for url in urls[1:]:
+            current = _urllib.parse.urlparse(_(url) or "").hostname or ""
+            current = re.sub(r"(?i)\Awww\.", "", current)
+
+            if current != first:
+                return False
+
+        return True
 
 def getHostHeader(url):
     """
@@ -4805,17 +5572,22 @@ def getHostHeader(url):
 
     >>> getHostHeader('http://www.target.com/vuln.php?id=1')
     'www.target.com'
+    >>> getHostHeader('http://[::1]:8080/vuln.php?id=1')
+    '[::1]:8080'
+    >>> getHostHeader('http://[::1]/vuln.php?id=1')
+    '[::1]'
     """
 
     retVal = url
 
     if url:
-        retVal = _urllib.parse.urlparse(url).netloc
+        parsed = _urllib.parse.urlparse(url)
+        retVal = parsed.netloc
+        defaultPort = {"http": 80, "https": 443, "ws": 80, "wss": 443}.get(parsed.scheme.lower())
 
-        if re.search(r"http(s)?://\[.+\]", url, re.I):
-            retVal = extractRegexResult(r"http(s)?://\[(?P<result>.+)\]", url)
-        elif any(retVal.endswith(':%d' % _) for _ in (80, 443)):
-            retVal = retVal.split(':')[0]
+        # Keep non-default ports, including 80 on HTTPS and 443 on HTTP.
+        if defaultPort is not None and retVal.endswith(':%d' % defaultPort):
+            retVal = retVal[:retVal.rfind(':')]
 
     if retVal and retVal.count(':') > 1 and not any(_ in retVal for _ in ('[', ']')):
         retVal = "[%s]" % retVal
@@ -4851,11 +5623,11 @@ def checkSystemEncoding():
         except LookupError:
             errMsg = "there is a known Python issue (#1616979) related "
             errMsg += "to support for charset 'cp720'. Please visit "
-            errMsg += "'http://blog.oneortheother.info/tip/python-fix-cp720-encoding/index.html' "
+            errMsg += "'https://web.archive.org/web/20160711002832/http://blog.oneortheother.info/tip/python-fix-cp720-encoding/index.html' "
             errMsg += "and follow the instructions to be able to fix it"
             logger.critical(errMsg)
 
-            warnMsg = "temporary switching to charset 'cp1256'"
+            warnMsg = "temporarily switching to charset 'cp1256'"
             logger.warning(warnMsg)
 
             _reload_module(sys)
@@ -4874,7 +5646,7 @@ def evaluateCode(code, variables=None):
     except KeyboardInterrupt:
         raise
     except Exception as ex:
-        errMsg = "an error occurred while evaluating provided code ('%s') " % getSafeExString(ex)
+        errMsg = "an error occurred while evaluating provided code ('%s')" % getSafeExString(ex)
         raise SqlmapGenericException(errMsg)
 
 def serializeObject(object_):
@@ -4885,7 +5657,7 @@ def serializeObject(object_):
     True
     """
 
-    return base64pickle(object_)
+    return serializeValue(object_)
 
 def unserializeObject(value):
     """
@@ -4893,11 +5665,11 @@ def unserializeObject(value):
 
     >>> unserializeObject(serializeObject([1, 2, 3])) == [1, 2, 3]
     True
-    >>> unserializeObject('gAJVBmZvb2JhcnEBLg==')
-    'foobar'
+    >>> unserializeObject(serializeObject('foobar')) == 'foobar'
+    True
     """
 
-    return base64unpickle(value) if value else None
+    return deserializeValue(value) if value else None
 
 def resetCounter(technique):
     """
@@ -4911,7 +5683,14 @@ def incrementCounter(technique):
     Increments query counter for a given technique
     """
 
-    kb.counters[technique] = getCounter(technique) + 1
+    # Note: the read-modify-write must be atomic since worker threads increment concurrently;
+    # guard with the shared 'count' lock when available (it is absent in isolated/doctest use)
+    lock = kb.locks.count if kb.get("locks") else None
+    if lock is not None:
+        with lock:
+            kb.counters[technique] = getCounter(technique) + 1
+    else:
+        kb.counters[technique] = getCounter(technique) + 1
 
 def getCounter(technique):
     """
@@ -4972,18 +5751,32 @@ def decodeDbmsHexValue(value, raw=False):
                 retVal = decodeHex(value)
 
             if not raw:
-                if not kb.binaryField:
-                    if Backend.isDbms(DBMS.MSSQL) and value.startswith("0x"):
+                # Note: values of binary columns are (hexed) texts too (cf. nullAndCastField())
+                if Backend.isDbms(DBMS.MSSQL) and value.startswith("0x"):
+                    try:
+                        retVal = retVal.decode("utf-16-le")
+                    except UnicodeDecodeError:
+                        pass
+
+                elif Backend.getIdentifiedDbms() in (DBMS.HSQLDB, DBMS.H2):
+                    try:
+                        retVal = retVal.decode("utf-16-be")
+                    except UnicodeDecodeError:
+                        pass
+
+                elif Backend.isDbms(DBMS.MAXDB):
+                    for encoding in ("utf-16-be",) if b"\x00" in retVal and not retVal.startswith(b".") else (conf.encoding or UNICODE_ENCODING, "iso-8859-1"):
                         try:
-                            retVal = retVal.decode("utf-16-le")
+                            retVal = re.sub(r"\A\.", "", retVal.decode(encoding))     # Note: leading dot is being added in nullAndCastField()
+                            break
                         except UnicodeDecodeError:
                             pass
 
-                    elif Backend.getIdentifiedDbms() in (DBMS.HSQLDB, DBMS.H2):
-                        try:
-                            retVal = retVal.decode("utf-16-be")
-                        except UnicodeDecodeError:
-                            pass
+                elif Backend.isDbms(DBMS.HANA):
+                    try:
+                        retVal = joinSurrogates(retVal.decode(UNICODE_ENCODING, "surrogatepass" if six.PY3 else "strict"))     # Note: CESU-8 (i.e. surrogate pairs) is being used
+                    except UnicodeDecodeError:
+                        pass
 
                 if not isinstance(retVal, six.text_type):
                     retVal = getUnicode(retVal, conf.encoding or UNICODE_ENCODING)
@@ -5006,6 +5799,10 @@ def extractExpectedValue(value, expected):
 
     >>> extractExpectedValue(['1'], EXPECTED.BOOL)
     True
+    >>> extractExpectedValue(['17'], EXPECTED.BOOL)
+    True
+    >>> extractExpectedValue(['0'], EXPECTED.BOOL)
+    False
     >>> extractExpectedValue('1', EXPECTED.INT)
     1
     >>> extractExpectedValue('7\\xb9645', EXPECTED.INT) is None
@@ -5026,10 +5823,10 @@ def extractExpectedValue(value, expected):
                     value = value == "true"
                 elif value in ('t', 'f'):
                     value = value == 't'
-                elif value in ("1", "-1"):
-                    value = True
                 elif value == '0':
                     value = False
+                elif re.search(r"\A-?[1-9]\d*\Z", value):
+                    value = True
                 else:
                     value = None
         elif expected == EXPECTED.INT:
@@ -5046,7 +5843,7 @@ def hashDBWrite(key, value, serialize=False):
     """
 
     if conf.hashDB:
-        _ = '|'.join((str(_) if not isinstance(_, six.string_types) else _) for _ in (conf.hostname, conf.path.strip('/') if conf.path is not None else conf.port, key, HASHDB_MILESTONE_VALUE))
+        _ = '|'.join((str(_) if not isinstance(_, six.string_types) else _) for _ in (conf.hostname, "%s%s" % (conf.path.strip('/'), ":%s" % conf.port if conf.port not in (None, 80, 443) else "") if conf.path is not None else ("%s:%s" % (conf.port, conf.dbmsDb) if conf.direct else conf.port), key, HASHDB_MILESTONE_VALUE))  # Note: in case of direct connection, database (e.g. SQLite file) is part of the key (likewise the non-default port of the web server)
         conf.hashDB.write(_, value, serialize)
 
 def hashDBRetrieve(key, unserialize=False, checkConf=False):
@@ -5057,7 +5854,7 @@ def hashDBRetrieve(key, unserialize=False, checkConf=False):
     retVal = None
 
     if conf.hashDB:
-        _ = '|'.join((str(_) if not isinstance(_, six.string_types) else _) for _ in (conf.hostname, conf.path.strip('/') if conf.path is not None else conf.port, key, HASHDB_MILESTONE_VALUE))
+        _ = '|'.join((str(_) if not isinstance(_, six.string_types) else _) for _ in (conf.hostname, "%s%s" % (conf.path.strip('/'), ":%s" % conf.port if conf.port not in (None, 80, 443) else "") if conf.path is not None else ("%s:%s" % (conf.port, conf.dbmsDb) if conf.direct else conf.port), key, HASHDB_MILESTONE_VALUE))  # Note: in case of direct connection, database (e.g. SQLite file) is part of the key (likewise the non-default port of the web server)
         retVal = conf.hashDB.retrieve(_, unserialize) if kb.resumeValues and not (checkConf and any((conf.flushSession, conf.freshQueries))) else None
 
         if not kb.inferenceMode and not kb.fileReadMode and isinstance(retVal, six.string_types) and any(_ in retVal for _ in (PARTIAL_VALUE_MARKER, PARTIAL_HEX_VALUE_MARKER)):
@@ -5080,12 +5877,12 @@ def resetCookieJar(cookieJar):
 
                 content = readCachedFileContent(conf.loadCookies)
                 content = re.sub("(?im)^#httpOnly_", "", content)
-                lines = filterNone(line.strip() for line in content.split("\n") if not line.startswith('#'))
+                lines = filterNone(line.strip(" \r") for line in content.split("\n") if not line.startswith('#'))
                 handle, filename = tempfile.mkstemp(prefix=MKSTEMP_PREFIX.COOKIE_JAR)
                 os.close(handle)
 
-                # Reference: http://www.hashbangcode.com/blog/netscape-http-cooke-file-parser-php-584.html
-                with openFile(filename, "w+b") as f:
+                # Reference: https://www.hashbangcode.com/blog/netscape-http-cooke-file-parser-php-584.html
+                with openFile(filename, "w+") as f:
                     f.write("%s\n" % NETSCAPE_FORMAT_HEADER_COOKIES)
                     for line in lines:
                         _ = line.split("\t")
@@ -5098,7 +5895,7 @@ def resetCookieJar(cookieJar):
             cookieJar.load(cookieJar.filename, ignore_expires=True)
 
             for cookie in cookieJar:
-                if getattr(cookie, "expires", MAX_INT) < time.time():
+                if (getattr(cookie, "expires", None) or MAX_INT) < time.time():  # Note: session cookies have 'expires' set to None
                     warnMsg = "cookie '%s' has expired" % cookie
                     singleTimeWarnMessage(warnMsg)
 
@@ -5144,20 +5941,22 @@ def prioritySortColumns(columns):
     Sorts given column names by length in ascending order while those containing
     string 'id' go first
 
-    >>> prioritySortColumns(['password', 'userid', 'name'])
-    ['userid', 'name', 'password']
+    >>> prioritySortColumns(['password', 'userid', 'name', 'id'])
+    ['id', 'userid', 'name', 'password']
     """
 
-    def _(column):
-        return column and re.search(r"^id|id$", column, re.I) is not None
+    recompile = re.compile(r"^id|id$", re.I)
 
-    return sorted(sorted(columns, key=len), key=functools.cmp_to_key(lambda x, y: -1 if _(x) and not _(y) else 1 if not _(x) and _(y) else 0))
+    return sorted(columns, key=lambda col: (
+        not (col and recompile.search(col)),
+        len(col)
+    ))
 
 def getRequestHeader(request, name):
     """
     Solving an issue with an urllib2 Request header case sensitivity
 
-    # Reference: http://bugs.python.org/issue2275
+    # Reference: https://bugs.python.org/issue2275
 
     >>> _ = lambda _: _
     >>> _.headers = {"FOO": "BAR"}
@@ -5193,6 +5992,44 @@ def isNumber(value):
     else:
         return True
 
+def splitOriginalValue(payload):
+    """
+    Splits original parameter value having a blank character (e.g. 'claw hammer') from the rest of the payload. As it is
+    a part of the string in the original statement, tamper scripts must not replace its characters
+
+    >>> splitOriginalValue("claw hammer' AND 1=1 AND 'a b'='a b") == ('claw hammer', "' AND 1=1 AND 'a b'='a b")
+    True
+    >>> splitOriginalValue('claw hammer') == ('claw hammer', '')
+    True
+    >>> splitOriginalValue("1 AND 'a b'='a b'") == ('', "1 AND 'a b'='a b'")
+    True
+    """
+
+    match = re.search(r"(?i)\A[^'\"]*\s[^'\"]*(?=['\"]\)*(?:\s+[A-Z]{2,}\b|\s*(?:\|\||[;+#]|--|/\*)))", payload or "")
+
+    if match and re.search(OPENING_QUOTE_REGEX, match.group(0)):   # Note: e.g. "1 AND a='#'"
+        match = None
+
+    if not match and re.search(r"\w\s+\w", payload or "") and not re.search(r"[^\w\s.,]", payload) and not any(_.upper() in kb.keywords for _ in re.findall(r"\w+", payload)):  # Note: value without any SQL (i.e. page template)
+        match = re.search(r"(?s)\A.*", payload)
+
+    return (match.group(0), payload[match.end():]) if match else ("", payload)
+
+def closingQuotePrefix(payload, quotes="'"):
+    """
+    Returns the start of the payload up to (and including) the quote closing the string in the original statement
+    (e.g. 1' AND 'a'='a). Such quote must not be taken as an opening one by tamper scripts
+
+    >>> closingQuotePrefix("abc=' AND 'x'='x") == "abc='"
+    True
+    >>> closingQuotePrefix("1 AND a=' x'") == ''
+    True
+    """
+
+    match = re.search(r"\A[^%s]*[%s](?=[\s);|+])" % (quotes, quotes), payload)
+
+    return match.group(0) if match and not re.search(OPENING_QUOTE_REGEX, match.group(0)[:-1]) else ""
+
 def zeroDepthSearch(expression, value):
     """
     Searches occurrences of value inside expression at 0-depth level
@@ -5207,10 +6044,21 @@ def zeroDepthSearch(expression, value):
     retVal = []
 
     depth = 0
-    for index in xrange(len(expression)):
-        if expression[index] == '(':
+    quote = None
+    index = 0
+    while index < len(expression):
+        char = expression[index]
+        if quote:  # Note: content inside a single/double quoted string literal is data, not structure - a delimiter/keyword there must not be matched (e.g. ',' or ' FROM ' inside 'a,b'/'x FROM y')
+            if char == quote:
+                if index + 1 < len(expression) and expression[index + 1] == quote:  # escaped quote (e.g. '')
+                    index += 1
+                else:
+                    quote = None
+        elif char in ('"', "'"):
+            quote = char
+        elif char == '(':
             depth += 1
-        elif expression[index] == ')':
+        elif char == ')':
             depth -= 1
         elif depth == 0:
             if value.startswith('[') and value.endswith(']'):
@@ -5218,23 +6066,191 @@ def zeroDepthSearch(expression, value):
                     retVal.append(index)
             elif expression[index:index + len(value)] == value:
                 retVal.append(index)
+        index += 1
 
     return retVal
 
+def maskNested(expression):
+    """
+    Returns (same length) expression having everything that is not a part of the outermost statement
+    (i.e. content of parentheses, string literals and quoted identifiers) masked, so that a search
+    for a keyword can't end up inside of (e.g.) a subquery
+
+    >>> maskNested("SELECT a,(SELECT MAX(b) FROM c) FROM d WHERE e='x LIMIT 1' LIMIT 2")
+    "SELECT a,(____________________) FROM d WHERE e='_________' LIMIT 2"
+    """
+
+    retVal = []
+    depth = 0
+    quote = None
+    index = 0
+    backslashEscapes = Backend.getIdentifiedDbms() == DBMS.MYSQL
+
+    while index < len(expression):
+        char = expression[index]
+
+        if quote:
+            if backslashEscapes and quote in ('"', "'") and char == "\\":  # Note: MySQL backslash-escaped char inside of a string literal
+                if index + 1 < len(expression):
+                    retVal.append("__")
+                    index += 2
+                else:
+                    retVal.append("_")
+                    index += 1
+                continue
+            elif char == quote:
+                if expression[index + 1:index + 2] == quote:  # escaped quote (e.g. '')
+                    retVal.append("__")
+                    index += 2
+                    continue
+                quote = None
+                retVal.append('_' if depth else char)
+            else:
+                retVal.append('_')
+        else:
+            if char == ')':
+                depth = max(0, depth - 1)
+
+            retVal.append('_' if depth else char)
+
+            if char == '(':
+                depth += 1
+            elif char in ('"', "'", '`', '['):
+                quote = ']' if char == '[' else char
+
+        index += 1
+
+    return "".join(retVal)
+
+def normalizeStrings(statement):
+    """
+    Rewrites PostgreSQL specific string literals (e.g. $$it's$$ and E'it\\'s') to the (same valued) ones where
+    a single quote is escaped only by doubling, so that the rest of the code doesn't have to know about them
+    """
+
+    if not Backend.isDbms(DBMS.PGSQL):
+        return statement
+
+    def _(match):
+        if match.group("tag"):
+            return "'%s'" % match.group("content").replace("'", "''")
+        elif match.group("escape"):
+            return re.sub(r"(?s)\\.", lambda match: "''" if match.group(0) == "\\'" else match.group(0), match.group(0))
+        else:
+            return match.group(0)
+
+    return re.sub(r"(?s)--[^\n]*|/\*.*?\*/|\"(?:[^\"]|\"\")*(?:\"|\Z)|(?P<escape>(?<![\w$])[Ee]'(?:''|\\.|[^'\\])*')|'(?:[^']|'')*(?:'|\Z)|(?<![\w$])(?P<tag>\$(?:[A-Za-z_]\w*)?\$)(?P<content>.*?)(?P=tag)", _, statement)
+
+def _statementPatterns():
+    """
+    Returns regular expressions for comments and quoted parts of a SQL statement (depending on the identified DBMS)
+    """
+
+    comment = r"/\*(?!!).*?\*/|--[^\n]*"
+    string = r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|`[^`]*`"
+
+    if Backend.getIdentifiedDbms() == DBMS.MYSQL:
+        comment = r"/\*(?!!).*?\*/|--(?=\s|\Z)[^\n]*|#[^\n]*"
+        string = r"'(?:''|\\.|[^'\\])*'|\"(?:\"\"|\\.|[^\"\\])*\"|`[^`]*`"
+    elif Backend.getIdentifiedDbms() in (DBMS.MSSQL, DBMS.SYBASE, DBMS.SQLITE, DBMS.ACCESS):
+        string += r"|\[[^\]]*\]"
+
+    return comment, string
+
+def stripCommentLines(statement):
+    """
+    Strips whole comment lines, except those being inside of the quoted parts (or other comments) of a SQL statement
+
+    >>> stripCommentLines("-- first\\nSELECT 'a\\n-- b'\\n  -- it's\\nFROM c")
+    "SELECT 'a\\n-- b'\\nFROM c"
+    """
+
+    line = "--" if Backend.getIdentifiedDbms() in (DBMS.MSSQL, DBMS.SYBASE) else "--|#"    # Note: e.g. #temp
+
+    return re.sub(r"(?ms)^[ \t]*(?:%s)[^\n]*(?:\n|\Z)|(%s|%s)" % ((line,) + _statementPatterns()), lambda match: match.group(1) or "", normalizeStrings(statement))
+
+def cleanStatement(statement):
+    """
+    Strips comments and collapses whitespace characters outside of the quoted parts of a SQL statement
+
+    >>> cleanStatement("SELECT a, -- first\\n\\tb /* second */ FROM c WHERE d='x  -- y'")
+    "SELECT a, b FROM c WHERE d='x  -- y'"
+    """
+
+    statement = normalizeStrings(statement)
+    comment, string = _statementPatterns()
+
+    def replace(match):
+        retVal = match.group(1)
+        if not retVal:
+            return " "
+        elif Backend.getIdentifiedDbms() == DBMS.MYSQL:     # Note: only doubled quotes are being recognized elsewhere
+            retVal = re.sub(r"(?s)\\(.)", lambda _: retVal[0] * 2 if _.group(1) == retVal[0] else _.group(0), retVal)
+            if retVal[0] == '"' and "'" in retVal:    # e.g. "it's"
+                retVal = "'%s'" % retVal[1:-1].replace('""', '"').replace("\\'", "'").replace("'", "''")
+        return retVal
+
+    return re.sub(r"(?s)(%s)|(?:\s|%s)+" % (string, comment), replace, statement).strip("; ")
+
+def stripOrderBy(expression):
+    """
+    Strips the (outermost) ORDER BY clause
+
+    >>> stripOrderBy("SELECT a FROM (SELECT a FROM b ORDER BY c LIMIT 2) d")
+    'SELECT a FROM (SELECT a FROM b ORDER BY c LIMIT 2) d'
+    >>> stripOrderBy("SELECT a FROM b ORDER BY c")
+    'SELECT a FROM b'
+    """
+
+    index = maskNested(expression).upper().rfind(" ORDER BY ")
+
+    return expression[:index] if index >= 0 else expression
+
 def splitFields(fields, delimiter=','):
     """
-    Returns list of (0-depth) fields splitted by delimiter
+    Returns list of (0-depth) fields split by delimiter
 
     >>> splitFields('foo, bar, max(foo, bar)')
     ['foo', 'bar', 'max(foo,bar)']
+    >>> splitFields("a, 'b, c', d")
+    ['a', "'b, c'", 'd']
+    >>> splitFields('a; b; max(c; d)', delimiter=';')
+    ['a', 'b', 'max(c;d)']
     """
 
-    fields = fields.replace("%s " % delimiter, delimiter)
-    commas = [-1, len(fields)]
-    commas.extend(zeroDepthSearch(fields, ','))
-    commas = sorted(commas)
+    # collapse "<delimiter> " -> "<delimiter>" but only OUTSIDE quoted string literals, so a
+    # space inside e.g. 'b, c' survives (the quote handling mirrors zeroDepthSearch)
+    normalized = []
+    quote = None
+    index = 0
+    while index < len(fields):
+        char = fields[index]
+        if quote:
+            normalized.append(char)
+            if char == quote:
+                if index + 1 < len(fields) and fields[index + 1] == quote:  # escaped quote (e.g. '')
+                    normalized.append(fields[index + 1])
+                    index += 2
+                    continue
+                else:
+                    quote = None
+        elif char in ('"', "'"):
+            quote = char
+            normalized.append(char)
+        elif char == delimiter and index + 1 < len(fields) and fields[index + 1] == ' ':
+            normalized.append(char)  # keep the delimiter, drop the single trailing space
+            index += 2
+            continue
+        else:
+            normalized.append(char)
+        index += 1
 
-    return [fields[x + 1:y] for (x, y) in _zip(commas, commas[1:])]
+    fields = "".join(normalized)
+    splits = [-1, len(fields)]
+    splits.extend(zeroDepthSearch(fields, delimiter))
+    splits = sorted(splits)
+
+    return [fields[x + 1:y] for (x, y) in _zip(splits, splits[1:])]
 
 def pollProcess(process, suppress_errors=False):
     """
@@ -5252,7 +6268,7 @@ def pollProcess(process, suppress_errors=False):
                 if returncode == 0:
                     dataToStdout(" done\n")
                 elif returncode < 0:
-                    dataToStdout(" process terminated by signal %d\n" % returncode)
+                    dataToStdout(" process terminated by signal %d\n" % -returncode)
                 elif returncode > 0:
                     dataToStdout(" quit unexpectedly with return code %d\n" % returncode)
 
@@ -5260,7 +6276,7 @@ def pollProcess(process, suppress_errors=False):
 
 def parseRequestFile(reqFile, checkParams=True):
     """
-    Parses WebScarab and Burp logs and adds results to the target URL list
+    Parses WebScarab, Burp and HAR logs and adds results to the target URL list
 
     >>> handle, reqFile = tempfile.mkstemp(suffix=".req")
     >>> content = b"POST / HTTP/1.0\\nUser-agent: foobar\\nHost: www.example.com\\n\\nid=1\\n"
@@ -5275,6 +6291,9 @@ def parseRequestFile(reqFile, checkParams=True):
         Parses WebScarab logs (POST method not supported)
         """
 
+        if WEBSCARAB_SPLITTER not in content:
+            return
+
         reqResList = content.split(WEBSCARAB_SPLITTER)
 
         for request in reqResList:
@@ -5283,17 +6302,17 @@ def parseRequestFile(reqFile, checkParams=True):
             cookie = extractRegexResult(r"COOKIE: (?P<result>.+?)\n", request, re.I)
 
             if not method or not url:
-                logger.debug("not a valid WebScarab log data")
+                logger.debug("not valid WebScarab log data")
                 continue
 
             if method.upper() == HTTPMETHOD.POST:
                 warnMsg = "POST requests from WebScarab logs aren't supported "
                 warnMsg += "as their body content is stored in separate files. "
-                warnMsg += "Nevertheless you can use -r to load them individually."
+                warnMsg += "Nevertheless, you can use option '-r' to load them individually"
                 logger.warning(warnMsg)
                 continue
 
-            if not(conf.scope and not re.search(conf.scope, url, re.I)):
+            if not (conf.scope and not re.search(conf.scope, url, re.I)):
                 yield (url, method, None, cookie, tuple())
 
     def _parseBurpLog(content):
@@ -5301,20 +6320,44 @@ def parseRequestFile(reqFile, checkParams=True):
         Parses Burp logs
         """
 
-        if not re.search(BURP_REQUEST_REGEX, content, re.I | re.S):
+        if re.search(r"\A\s*\{", content) and '"entries"' in content:
+            reqResList = []
+            try:
+                entries = json.loads(content)["log"]["entries"]
+            except (ValueError, KeyError, TypeError):
+                entries = []
+            for entry in entries:  # Note: HAR (HTTP Archive) logs (e.g. ZAP, browsers) - re-serialized into raw requests
+                try:
+                    request = entry["request"]
+                    url = request["url"]
+                    headers = [(_["name"], _["value"]) for _ in request.get("headers", []) if not _["name"].startswith(':')]
+                    if not any(_[0].upper() == HTTP_HEADER.HOST.upper() for _ in headers):
+                        headers.insert(0, (HTTP_HEADER.HOST, _urllib.parse.urlsplit(url).netloc))
+                    postData = request.get("postData") or {}
+                    body = postData.get("text") or ""
+                    if not body and "urlencoded" in (postData.get("mimeType") or "").lower():  # Note: 'text' and 'params' are mutually exclusive by specification
+                        body = DEFAULT_GET_POST_DELIMITER.join("%s=%s" % tuple(urlencode(_.get(key) or "", safe='%') for key in ("name", "value")) for _ in (postData.get("params") or []))
+                    reqResList.append("%s %s HTTP/1.1\n%s\n\n%s" % (request["method"], url, "\n".join("%s: %s" % _ for _ in headers), body))
+                except (KeyError, TypeError, AttributeError, ValueError):
+                    continue
+        elif not re.search(BURP_REQUEST_REGEX, content, re.I | re.S):
             if re.search(BURP_XML_HISTORY_REGEX, content, re.I | re.S):
                 reqResList = []
                 for match in re.finditer(BURP_XML_HISTORY_REGEX, content, re.I | re.S):
-                    port, request = match.groups()
+                    port, protocol, request = match.groups()
+                    protocol = (protocol or "").lower()
                     try:
                         request = decodeBase64(request, binary=False)
-                    except (binascii.Error, TypeError):
+                    except (binascii.Error, TypeError, ValueError):
                         continue
-                    _ = re.search(r"%s:.+" % re.escape(HTTP_HEADER.HOST), request)
+                    _ = re.search(r"(?im)^%s:.+" % re.escape(HTTP_HEADER.HOST), request)
                     if _:
-                        host = _.group(0).strip()
-                        if not re.search(r":\d+\Z", host):
-                            request = request.replace(host, "%s:%d" % (host, int(port)))
+                        host = value = _.group(0).strip()
+                        if not re.search(r":\d+\Z", host) and int(port) != (443 if protocol == "https" else 80):
+                            value = "%s:%d" % (value, int(port))
+                        if protocol and "://" not in value:  # Note: item's <protocol> (as the port alone can't tell e.g. HTTPS on 8443)
+                            value = re.sub(r"\A([^:]+:\s*)", r"\g<1>%s://" % protocol, value)
+                        request = request[:_.start()] + value + request[_.start() + len(host):]
                     reqResList.append(request)
             else:
                 reqResList = [content]
@@ -5324,7 +6367,7 @@ def parseRequestFile(reqFile, checkParams=True):
         for match in reqResList:
             request = match if isinstance(match, six.string_types) else match.group(1)
             request = re.sub(r"\A[^\w]+", "", request)
-            schemePort = re.search(r"(http[\w]*)\:\/\/.*?\:([\d]+).+?={10,}", request, re.I | re.S)
+            schemePort = None if re.search(r"\A[A-Z]+ [^\n]+ HTTP/[\d.]+\s*\n", request) else re.search(r"(http[\w]*)\:\/\/.*?\:([\d]+).+?={10,}", request[:request.rfind("=" * 10) + 10], re.I | re.S)  # Note: only up to the last separator, as otherwise it takes cubic time (e.g. in case of JSON body with URLs)
 
             if schemePort:
                 scheme = schemePort.group(1)
@@ -5332,6 +6375,12 @@ def parseRequestFile(reqFile, checkParams=True):
                 request = re.sub(r"\n=+\Z", "", request.split(schemePort.group(0))[-1].lstrip())
             else:
                 scheme, port = None, None
+
+                # Note: Burp's entry header line (e.g. '16:20:47  https://www.target.com:443  [1.2.3.4]') is right above the request's separator
+                if not isinstance(match, six.string_types):
+                    _ = re.search(r"(?P<scheme>https?)://[^\s/]+:(?P<port>\d+)\s+\[[^\]]*\]\s*\Z", content[max(0, match.start() - 2048):match.start()].rstrip("=\r\n\t "), re.I)  # Note: only the closest part, as otherwise it takes quadratic time
+                    if _:
+                        scheme, port = _.group("scheme"), _.group("port")
 
             if "HTTP/" not in request:
                 continue
@@ -5358,9 +6407,14 @@ def parseRequestFile(reqFile, checkParams=True):
                 if not line.strip() and index == len(lines) - 1:
                     break
 
+                if method and data is None and re.search(r"\AHTTP/[\d.]+ \d{3}\b", line):  # Note: start of the (stored) response
+                    break
+
+                line = re.sub(INJECT_HERE_REGEX, CUSTOM_INJECTION_MARK_CHAR, line)
+
                 newline = "\r\n" if line.endswith('\r') else '\n'
                 line = line.strip('\r')
-                match = re.search(r"\A([A-Z]+) (.+) HTTP/[\d.]+\Z", line) if not method else None
+                match = re.search(r"\A([A-Z]+) (.+) HTTP/[\d.]+\s*\Z", line) if not method else None
 
                 if len(line.strip()) == 0 and method and (method != HTTPMETHOD.GET or forceBody) and data is None:
                     data = ""
@@ -5383,28 +6437,35 @@ def parseRequestFile(reqFile, checkParams=True):
                 elif "?" in line and "=" in line and ": " not in line:
                     params = True
 
+                # HTTP/2 pseudo-headers (e.g. ':authority')
+                elif line.startswith(':'):
+                    continue
+
                 # Headers
                 elif re.search(r"\A\S+:", line):
                     key, value = line.split(":", 1)
                     value = value.strip().replace("\r", "").replace("\n", "")
 
-                    # Note: overriding values with --headers '...'
-                    match = re.search(r"(?i)\b(%s): ([^\n]*)" % re.escape(key), conf.headers or "")
+                    # Note: overriding values with --headers '...'; the lookbehind prevents the key
+                    # from matching the hyphen-suffix tail of a longer header name (e.g. 'Host'
+                    # matching inside 'X-Forwarded-Host'), which would corrupt the outgoing header
+                    match = re.search(r"(?i)(?:\A|\n|\\n)\s*(%s):[ \t]*(.*?)\s*(?=\\r|\\n|\r|\n|\Z)" % re.escape(key), conf.headers or "")
                     if match:
                         key, value = match.groups()
 
                     # Cookie and Host headers
                     if key.upper() == HTTP_HEADER.COOKIE.upper():
-                        cookie = value
+                        cookie = "%s; %s" % (cookie, value) if cookie else value  # Note: (e.g. HTTP/2) cookies can be split into multiple headers
                     elif key.upper() == HTTP_HEADER.HOST.upper():
                         if '://' in value:
                             scheme, value = value.split('://')[:2]
 
-                        port = extractRegexResult(r":(?P<result>\d+)\Z", value)
-                        if port:
-                            value = value[:-(1 + len(port))]
-
-                        host = value
+                        _ = extractRegexResult(r":(?P<result>\d+)\Z", value)
+                        if _:
+                            port = _
+                            host = value[:-(1 + len(port))]
+                        else:
+                            host = value    # Note: keeping port (if any) from e.g. Burp's entry header line
 
                     # Avoid to add a static content length header to
                     # headers and consider the following lines as
@@ -5414,12 +6475,28 @@ def parseRequestFile(reqFile, checkParams=True):
                         params = True
 
                     # Avoid proxy and connection type related headers
-                    elif key not in (HTTP_HEADER.PROXY_CONNECTION, HTTP_HEADER.CONNECTION, HTTP_HEADER.IF_MODIFIED_SINCE, HTTP_HEADER.IF_NONE_MATCH):
+                    elif key.upper() not in (_.upper() for _ in (HTTP_HEADER.PROXY_CONNECTION, HTTP_HEADER.CONNECTION, HTTP_HEADER.IF_MODIFIED_SINCE, HTTP_HEADER.IF_NONE_MATCH)):  # Note: in lowercase in case of HTTP/2
                         headers.append((getUnicode(key), getUnicode(value)))
 
                     if kb.customInjectionMark in re.sub(PROBLEMATIC_CUSTOM_INJECTION_PATTERNS, "", value or ""):
                         params = True
 
+            # Note: chunk sizes are not part of the (parameter) data itself
+            if data and any(_[0].upper() == HTTP_HEADER.TRANSFER_ENCODING.upper() and "chunked" in _[1].lower() for _ in headers):
+                decoded, remaining = b"", getBytes(data)
+                match = re.search(br"\A([0-9A-Fa-f]+)[^\n]*\n", remaining)
+
+                while match and int(match.group(1), 16):
+                    remaining = remaining[match.end():]
+                    decoded += remaining[:int(match.group(1), 16)]
+                    remaining = remaining[int(match.group(1), 16):]
+                    match = re.search(br"\A\r?\n([0-9A-Fa-f]+)[^\n]*(\n|\Z)", remaining)
+
+                if match:
+                    data = getUnicode(decoded)
+                    headers = [_ for _ in headers if _[0].upper() != HTTP_HEADER.TRANSFER_ENCODING.upper()]
+
+            data = re.sub(r"(?s)\nHTTP/[\d.]+ \d{3}\b[^\n]*\n[\w-]+:.*", "", data) if data else data  # Note: (stored) response after the body
             data = data.rstrip("\r\n") if data else data
 
             if getPostReq and (params or cookie or not checkParams):
@@ -5432,8 +6509,8 @@ def parseRequestFile(reqFile, checkParams=True):
                     scheme = "https"
                     port = port or "443"
 
-                if not host:
-                    errMsg = "invalid format of a request file"
+                if not host and not url.startswith("http"):
+                    errMsg = "invalid format of a request file (missing header '%s')" % HTTP_HEADER.HOST
                     raise SqlmapSyntaxException(errMsg)
 
                 if not url.startswith("http"):
@@ -5441,7 +6518,7 @@ def parseRequestFile(reqFile, checkParams=True):
                     scheme = None
                     port = None
 
-                if not(conf.scope and not re.search(conf.scope, url, re.I)):
+                if not (conf.scope and not re.search(conf.scope, url, re.I)):
                     yield (url, conf.method or method, data, cookie, tuple(headers))
 
     content = readCachedFileContent(reqFile)
@@ -5463,7 +6540,7 @@ def parseRequestFile(reqFile, checkParams=True):
 
 def getSafeExString(ex, encoding=None):
     """
-    Safe way how to get the proper exception represtation as a string
+    Safe way how to get the proper exception representation as a string
 
     >>> getSafeExString(SqlmapBaseException('foobar')) == 'foobar'
     True
@@ -5512,7 +6589,12 @@ def unsafeVariableNaming(value):
     """
 
     if value.startswith(EVALCODE_ENCODED_PREFIX):
-        value = decodeHex(value[len(EVALCODE_ENCODED_PREFIX):], binary=False)
+        # Note: the suffix is only hex when produced by safeVariableNaming(); a user-defined
+        # name that merely happens to start with the prefix (e.g. via --eval) is left intact
+        try:
+            value = decodeHex(value[len(EVALCODE_ENCODED_PREFIX):], binary=False)
+        except (binascii.Error, ValueError, TypeError):
+            pass
 
     return value
 
@@ -5539,11 +6621,14 @@ def removePostHintPrefix(value):
 
     >>> removePostHintPrefix("JSON id")
     'id'
+    >>> removePostHintPrefix("JSON #2 id")
+    'id'
     >>> removePostHintPrefix("id")
     'id'
     """
 
-    return re.sub(r"\A(%s) " % '|'.join(re.escape(__) for __ in getPublicTypeMembers(POST_HINT, onlyValues=True)), "", value)
+    return re.sub(r"\A(%s) (#\d+ )?" % '|'.join(re.escape(__) for __ in getPublicTypeMembers(POST_HINT, onlyValues=True)), "", value)
+
 
 def chunkSplitPostData(data):
     """
@@ -5555,7 +6640,7 @@ def chunkSplitPostData(data):
     """
 
     length = len(data)
-    retVal = ""
+    retVal = []
     index = 0
 
     while index < length:
@@ -5575,33 +6660,70 @@ def chunkSplitPostData(data):
                 break
 
         index += chunkSize
-        retVal += "%x;%s\r\n" % (chunkSize, salt)
-        retVal += "%s\r\n" % candidate
 
-    retVal += "0\r\n\r\n"
+        # Append to list instead of recreating the string
+        retVal.append("%x;%s\r\n" % (len(getBytes(candidate)), salt))
+        retVal.append("%s\r\n" % candidate)
 
-    return retVal
+    retVal.append("0\r\n\r\n")
 
-def checkSums():
+    return "".join(retVal)
+
+def isGitRepository():
     """
-    Validate the content of the digest file (i.e. sha256sums.txt)
-    >>> checkSums()
+    Whether the running source tree is a git working copy (i.e. a clone / dev checkout, as opposed to a
+    pip/tarball install)
+    """
+
+    return os.path.isdir(os.path.join(paths.SQLMAP_ROOT_PATH, ".git"))
+
+def codeIsModified():
+    """
+    Best-effort check whether a git working copy has local modifications, used to avoid auto-reporting
+    crashes that stem from a user's OWN changes. Only meaningful for git checkouts (dev/clone); a
+    pip/tarball install is taken as shipped (returns False). A transient git error also yields False,
+    so a missing git binary never silences a legitimate report.
+
+    >>> codeIsModified() in (True, False)
     True
     """
 
-    retVal = True
+    retVal = False
 
-    if paths.get("DIGEST_FILE"):
-        for entry in getFileItems(paths.DIGEST_FILE):
-            match = re.search(r"([0-9a-f]+)\s+([^\s]+)", entry)
-            if match:
-                expected, filename = match.groups()
-                filepath = os.path.join(paths.SQLMAP_ROOT_PATH, filename).replace('/', os.path.sep)
-                checkFile(filepath)
-                with open(filepath, "rb") as f:
-                    content = f.read()
-                if not hashlib.sha256(content).hexdigest() == expected:
-                    retVal &= False
-                    break
+    if isGitRepository():
+        try:
+            process = subprocess.Popen("git diff-index --quiet HEAD --", shell=True, cwd=paths.SQLMAP_ROOT_PATH, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            process.communicate()
+            if process.returncode == 1:             # 0 == clean, 1 == modified (anything else == git error)
+                retVal = True
+        except Exception:
+            pass
 
     return retVal
+
+def safeCompareStrings(a, b):
+    """
+    Constant-time string comparison to prevent timing attacks.
+    >>> safeCompareStrings("test", "test")
+    True
+    >>> safeCompareStrings("test", None)
+    False
+    >>> safeCompareStrings("test1", "test2")
+    False
+    """
+    if a is None or b is None:
+        return a == b
+
+    a, b = getBytes(a, unsafe=False), getBytes(b, unsafe=False)  # Note: hmac.compare_digest() raises TypeError for non-ASCII strings
+
+    if hasattr(hmac, "compare_digest"):
+        return hmac.compare_digest(a, b)
+
+    # Fallback for Python < 2.7.7 and < 3.3
+    if len(a) != len(b):
+        return False
+
+    result = 0
+    for x, y in zip(bytearray(a), bytearray(b)):
+        result |= x ^ y
+    return result == 0

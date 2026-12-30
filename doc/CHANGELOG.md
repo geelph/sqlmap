@@ -1,4 +1,273 @@
-# Version 1.7 (2022-01-02)
+# Version 2.0 (WIP)
+
+* [View changes](https://github.com/sqlmapproject/sqlmap/compare/1.10...master)
+
+## Injection techniques
+
+* Added the switch `--nosql`. It tests for NoSQL injection. It also dumps the data that it finds.
+* Added the switch `--xpath`. It tests for XPath injection.
+* Added the switch `--ldap`. It tests for LDAP injection.
+* Added the switch `--ssti`. It tests for server-side template injection. It also covers Struts2 and OGNL.
+* Added the switch `--graphql`. It tests for GraphQL injection.
+* Added the switch `--hql`. It tests for HQL and JPQL (Hibernate ORM) injection.
+* Added the switch `--sparql`. It tests for SPARQL injection in triple stores (Apache Jena, Virtuoso, Blazegraph, GraphDB). It confirms the finding with a SPARQL-only construct and then blindly dumps the predicates and the triple objects of the default graph.
+* Added the switch `--odata`. It tests for OData `$filter` injection (Microsoft OData, Apache Olingo). It confirms the finding with an OData-only function, tells the versions apart, and blindly dumps the entities, including the properties that the endpoint does not return.
+* Added the switch `--xslt`. It tests for XSLT injection. The engine names itself in the response. sqlmap then dumps the XML document that the stylesheet transforms. It also reads the files that the engine can reach. When the engine exposes an extension bridge (PHP `php:function` or the Xalan `java:` namespace), sqlmap reads any file through it, and with `--os-cmd` or `--os-shell` it runs operating system commands.
+* Added the switch `--xxe`. It tests for XML External Entity injection. It uses in-band, error-based, and out-of-band channels. The options `--oob-server` and `--oob-token` set your own out-of-band server.
+* Added the switch `--jwt`. It examines JSON Web Tokens for weak keys and for injection in the claims.
+* sqlmap now offers to get around a WAF/IPS on its own. Once it identifies one and the ordinary payloads come back blocked, it drops the scanner fingerprint and tries the tamper scripts that suit that WAF, and it keeps the first one that brings the injection back.
+
+## Speed
+
+* Added the switch `--timeless`. It reads each blind bit from the HTTP/2 response order. It does not use a delay. sqlmap calibrates the target first, and it uses the usual time-based technique if the target does not support it.
+* Added the switch `--multi-bit`. On a page that renders rows, one request reads a bit from each row that comes back instead of only one bit.
+* Added set-membership (Huffman) retrieval for blind dumps. It needs fewer requests for each character. Use `--no-huffman` to stop it.
+* Made the blind dumps faster. sqlmap learns how long the values of each column are and which values repeat, so it guesses the end of a value and the likely next characters. On our test targets this took a third to a half fewer requests.
+* Added keyset (seek) pagination for blind table dumps. Use `--no-keyset` to stop it.
+* Added parallel retrieval of values in blind mode. Each thread retrieves a different value.
+* Made Keep-Alive the default. Use the switch `--no-keep-alive` to stop it.
+* Added the reuse of HTTP/2 connections.
+* Added the switch `--lengths`. It compares the pages only by the content length.
+* Made the HashDB operations faster.
+* Made the processing of large pages much faster. Also, large Burp logs (`-l`), request files (`-r`) with big JSON bodies, and pages made to slow sqlmap down no longer take minutes to process.
+* Made the tamper script `luanginxmore` much faster.
+
+## Targets and results
+
+* Added the option `--openapi`. It makes the list of targets from an OpenAPI or Swagger document. The options `--openapi-base` and `--openapi-tags` limit that list.
+* Added the switch `--mine-params`. It finds hidden GET parameters.
+* Added the switch `--proof`. It proves the exploitation of each injection point that it finds. It also writes the proof to the file `proof.md`, in Markdown.
+* Added the option `--report-json`. It writes the results of the run to a JSON file.
+* Added the switch `--procs`. It retrieves the stored procedures and their source code.
+* Added the switch `--links`. It enumerates the database links (Microsoft SQL Server linked servers and Oracle database links).
+* Added the switch `--audit`. It audits the security configuration of MySQL, PostgreSQL, Microsoft SQL Server, and Oracle.
+* Added the switch `--browser`. It uses a headless browser to pass the anti-bot challenges. sqlmap solves the Anubis challenges on its own.
+* Added the option `--auth-refresh`. It runs a script that refreshes the authentication when the target answers with HTTP 401.
+* The option `-l` now also reads HAR logs (e.g. from ZAP or a browser).
+* The option `-T` now also limits the `--graphql` dumps.
+* sqlmap now suggests the closest option for a mistyped one, and warns about each parameter from `-p` that is not in the request.
+* Added JSONL as a dump format.
+* Added the cracking of newer password hashes: bcrypt, SHA-256 and SHA-512 crypt, PBKDF2 (Django, Werkzeug, and ASP.NET Identity), scrypt (Werkzeug, only on Python 3), PostgreSQL SCRAM, MySQL `caching_sha2_password`, and Oracle 12c.
+* Added the use of sqlmap as a library.
+* Added experimental support for gRPC-Web (text) requests.
+* Added the switch `--skip-xmlencode`. It stops the safe encoding of the payloads in SOAP/XML data.
+* Improved the crawler. It now finds the endpoints in JavaScript files.
+
+## Back-end DBMS
+
+* Added support for SAP HANA.
+* The switches `--search`, `--comments`, and `--roles` now work on SAP MaxDB.
+* Added support for Snowflake.
+* Added support for Google Cloud Spanner.
+* Added support for DuckDB and Trino as forks.
+* Added the switch `--esperanto`. It enumerates a back-end DBMS that sqlmap cannot identify.
+* Added XQuery support to the switch `--xpath`. XQuery is a superset of XPath, so the same injection point gives more. On a back-end that supports it, sqlmap reads a file through `unparsed-text()`.
+* Added error-based payloads for CUBRID, InterSystems Cache, Virtuoso, H2, Firebird, Vertica, SAP HANA, and Microsoft Access.
+* Added time-based payloads for CUBRID and Microsoft Access.
+* Added a boolean-based blind payload for the MySQL ORDER BY clause.
+* The option `--suffix` now also applies to the DNS exfiltration queries.
+* Added out-of-band DNS channels for H2 and ClickHouse.
+* The option `--dns-domain` now also accepts the value `interactsh`. sqlmap then uses a public interactsh server, so you do not need your own domain.
+* Added PostgreSQL command execution through a PL extension.
+* Added the running of non-query statements without stacked queries through a gadget. On PostgreSQL, when the `dblink` extension is there and the current user can run it, `--sql-query`, `--file-write`, `--os-cmd`, and `--os-shell` now work from a plain (e.g. boolean-based) injection point.
+* Added file read and file write support for SQLite through the `fileio` extension functions `readfile` and `writefile`.
+* Added the data access and the security type of a routine to the output of `--procs` on MySQL and PostgreSQL, so a routine that runs as its definer or that modifies data stands out.
+* Added stacked query payloads for Microsoft SQL Server and Sybase that carry no semicolon, so a filtered semicolon alone no longer hides the technique.
+* Added the error signatures that tell the MySQL and the PostgreSQL forks apart: Doris, StarRocks, CockroachDB, YugabyteDB, OpenGauss, DuckDB, and Trino. These forks keep the wording of the engine that they come from, so only a leaked driver package or an engine-internal source reference gives them away.
+* Made the fingerprinting payloads friendlier to a WAF, so the version detection survives where it used to get blocked.
+* Added the tamper scripts `blindbinary`, `castprefix`, `dollarquote`, `infoschema2innodb`, `mid2leftright`, `mssqlnosemicolon`, `odbcbrace`, `oraclequote`, `quote2ltat`, `sign`, `sleep2hex`, `uniontable`, `unionvalues`, and `unionvaluesrow`.
+
+## Fewer dependencies
+
+* Added an HTTP/2 client. It uses only the standard library.
+* Added WebSocket support. It uses only the standard library.
+* Added the decoding of Brotli and Zstandard responses. It uses only the standard library.
+* Added Kerberos and Negotiate authentication. It uses only the standard library.
+* Added NTLM authentication. This removed a deprecated third-party library.
+* The option `-d` now works for many DBMSes without a third-party driver. sqlmap has its own small clients for them, and it uses them when the driver is missing.
+* Rewrote the Keep-Alive handler. This removed the third-party package `keepalive`.
+* Removed the third-party packages `beautifulsoup`, `multipart`, `odict`, and `prettyprint`.
+* Replaced SocksiPy with PySocks.
+
+## Security
+
+* Removed all use of `pickle`. sqlmap now uses JSON for the session data and for the other serialized data.
+* The REST API now requires authentication credentials.
+* Put the option `--eval` behind the environment variable `SQLMAP_UNSAFE_EVAL`.
+* Put the option `--alert` behind the environment variable `SQLMAP_UNSAFE_ALERT`.
+* The REST API server now refuses the options that write to a file of your choice (`dumpFile`, `harFile`, `resultsFile`, and `trafficFile`) and the option `msfPath`. A client with a password could use them to run its own code on the server.
+* Hardened the Brotli and the Zstandard decoders against hostile input.
+* The target can no longer send control characters (e.g. escape sequences) to your terminal.
+* sqlmap no longer sends the credentials to a different host after a redirection.
+
+## Correctness
+
+* sqlmap now ends with the exit code 1 when a run fails (e.g. it cannot connect to the target, or a parameter from `-p` is not in the request). It was 0. A run that finds no injection still ends with 0.
+* The environment variables for switches (e.g. `SQLMAP_PURGE`) now accept `0` and `false`. Such a value used to turn the switch on.
+* sqlmap no longer loses the retrieved data when the session file is locked, when the disk is full, or after Ctrl+C.
+* The REST API now reports the errors of a scan in `error`, as `--report-json` does. An inactive connection no longer blocks the server.
+* sqlmap now warns about each unknown option in a configuration file.
+* When sqlmap is used as a library, the relative paths now start from the current directory.
+* Made the boolean inference more reliable when the network has much jitter.
+* Added automatic recovery when the page charset and the data charset do not agree.
+* sqlmap now finds binary fields automatically in blind mode.
+* Added support for the response code 429 (rate limit).
+* Corrected the retrieval of UTF8MB4 characters from MySQL.
+* Corrected the Set-Cookie behavior in redirections. Added support for domain cookies.
+* sqlmap now keeps the value of an injected Host header.
+* Removed the time outliers from the time statistics.
+* Improved the detection of the SQL dialect of the target.
+* The switch `--xpath` no longer reports an injection when the page changes only because it shows the payload again. Reflection is not proof that an expression was evaluated.
+* sqlmap now makes sure that the random markers around the retrieved data are all different. Two equal markers made the error-based technique give back the wrong character.
+* Made the heuristic hints of the non-SQL switches exclusive. A signature no longer matches the errors of a different engine, an ordinary SQL error, or a page that only contains the name of a template engine.
+* Corrected the GraphQL validation signatures. They now match the quotes in the way that the JSON body escapes them.
+* Added the error signatures of Mako and of DynamoDB. sqlmap did not recognise the errors of these two back-ends.
+* sqlmap no longer stops with an exception on a JWT whose signature is not valid base64url. Such a signature cannot be an HMAC that sqlmap could verify, so it is reported as not crackable instead.
+* Corrected the uppercasing of the keywords in the shown queries. A word that merely contains a keyword (e.g. a table named `selected`) and a keyword inside a quoted string are now left alone.
+* Corrected the cracking of the old Oracle password hashes when the user name or the password does not come in as text.
+* sqlmap now skips a UNION test whose request has no `char` element instead of stopping with an exception. Only a hand-edited `payloads/union_query.xml` can hold such a test.
+* The gadget check now runs the gadget itself instead of only looking for the extension. A user that cannot use it no longer gets a false success.
+* Corrected the dumps in which the values of different rows were mixed. This happened with the error-based and the blind techniques on tables without a unique column (e.g. on MySQL, MariaDB, and Microsoft SQL Server). The same problem gave some of the password hashes from `--passwords` to the wrong users.
+* sqlmap now finds more injections with the default options: on pages with volatile content, on pages with only small differences, and in the UNION queries on SQLite.
+* Corrected `--file-write` on MySQL and MariaDB (binary files were damaged, and large ones were cut), and the output of `--os-cmd` and `--os-shell` (e.g. nothing came back on PostgreSQL with the blind techniques).
+* Corrected the time-based technique on CockroachDB, and `--passwords` on Sybase and on MySQL before version 5.7.
+* Corrected the retrieval from the MySQL table that the vulnerable statement itself changes (e.g. an injection in `UPDATE users`). MySQL refuses to read such a table directly, so nothing was retrieved.
+* Corrected the detection for text parameters whose value is also printed on the page. sqlmap could pick that same value as the string that marks a true response, and then it rejected a real injection.
+* Corrected more than 360 smaller issues. They were in the request handling (cookies, anti-CSRF tokens, `--param-del`, `-p`, HTTP/2, proxies), in the handling of the SQL queries (`--sql-query` with LIMIT and OFFSET, MIN() and MAX(), string literals), and in the dumps (`--dump-format`, `--start` and `--stop`, `--count`).
+* sqlmap now recognizes a target that blocks only its default User-Agent, and it offers to get around that. It also uses the tamper scripts that it chose on its own when it resumes a session.
+* Corrected more than 15 tamper scripts. The payloads with quoted names, values with spaces, or more than one UNION were damaged (e.g. by `between`, `space2comment`, and `modsecurityversioned`).
+* Corrected the dumps on Oracle (a long BLOB or CLOB value made the whole row disappear, and the dates had no time) and on Microsoft SQL Server (the dates had no seconds, and the money values were rounded).
+* Corrected `--hex` for binary columns, and the values that contain the word NULL. They were shown as missing.
+* Corrected the switch `--mine-params`. It reported each parameter on the pages that repeat the whole query string.
+* Corrected the takeover features on Microsoft SQL Server, now tested on a real Windows Server: the output of `--os-cmd` (blank lines, non-ASCII characters), `--file-read` and `--file-write` (UTF-16, empty, and large files), `--reg-read`, `--reg-add`, and `--reg-del` (special characters in the values), `--dbms-cred` (it did not work since version 2012), and the DBA status of the Windows logins.
+* Corrected the retrieval of rows on Microsoft SQL Server 2012+ and Azure. Duplicate rows were lost.
+* Corrected the REST API results of a scan with many targets. Only the results of the last target came back. Each target now also has its own group in `--report-json`.
+* A Cookie header given with `-H` or `--headers` is now tested in the same way as `--cookie`.
+* Corrected the scans with many targets (e.g. `-m`). The comparison string or HTTP code that sqlmap chose for one target was also used for the next ones, so their injections could be missed.
+* Corrected the blind dumps of the SQLite tables without a rowid. All of the values came back blank.
+* Corrected the dumps, `--search`, `--count`, and `--sql-query` on the less common DBMSes (TiDB, CockroachDB, CrateDB, ClickHouse, MonetDB, H2, HSQLDB, Derby, and Firebird). For example, Derby gave blank numeric columns, and TiDB gave damaged non-ASCII characters.
+* Corrected the takeover features on MySQL and PostgreSQL. `--file-write` on PostgreSQL could report success for a file that was not written, `--os-cmd` on PostgreSQL lost the output of a command that failed, and the file upload on MySQL lowered the server variable `max_allowed_packet`.
+* Corrected `--sql-file` with the option `-d`. On MySQL and SQLite nothing was executed when the file had more than one statement.
+* Corrected the detection of a boolean-based injection on pages where a whole table or list changes with each request, and the resuming of such injections.
+* Corrected `--count` when one table is too slow. sqlmap now skips that table and keeps the other counts.
+* Corrected the blind retrieval of values with Windows line endings on DBMSes such as Oracle, DB2, and SQLite. The value could end at the first carriage return.
+* Corrected the UNION technique on pages that show only one row when the DBMS does not keep the order of the rows (e.g. TiDB). The retrieval could fail at random.
+* Corrected the error-based dumps on InterSystems IRIS (every value was `1`), and the custom queries with `ORDER BY` or `LIMIT` there.
+* Corrected the custom `SELECT DISTINCT(...)` queries with the UNION technique when the first column is not the injectable one (e.g. on InterSystems IRIS).
+* Corrected the retrieval of values with URL-encoded characters. For example, a stored `a%20b` was shown as `a b`.
+* Corrected `--tables` on servers with many databases. The request was too long, and sqlmap found no tables.
+* Corrected displaying of NULL values in dumped tables with switch `--no-cast`.
+* `--tables` (along with `--dump` and `--search`) now covers views on PostgreSQL, SQLite and Firebird.
+* Custom queries (`--sql-query`, `--sql-shell` and `--sql-file`) now work with multiple columns, `ORDER BY`, `GROUP BY` and `UNION` on H2, HSQLDB, Apache Derby, MonetDB, CrateDB, ClickHouse and Firebird too.
+* The results of custom queries (`--sql-query`, `--sql-shell`, and `--sql-file`) now show `NULL` for a NULL value. They used to show an empty line on most of the DBMSes.
+* sqlmap no longer takes some error pages for a UNION query with 9, 99, or 999 columns. This happened on pages that print a part of the payload. The scan could then run for more than half an hour without a result.
+* A failed `--users`, `--statements`, or `--procs` (e.g. because of missing rights) no longer stops the rest of the run (e.g. with `-a`).
+* Custom queries with `LIMIT` and `OFFSET` now work on InterSystems IRIS and Cache together with `ORDER BY`, and also with the blind and error-based techniques.
+* Custom queries can now be typed carelessly: in lowercase, without spaces (e.g. `select*from users`), with quoted names (e.g. `` `it's` ``), comments, and more statements in one line. sqlmap now also tells you when a query probably failed.
+* Corrected the reading of request files: UTF-16 files (e.g. from Windows PowerShell), a response saved after the request, lowercase headers from HTTP/2, and HAR files with only the parsed parameters.
+* Corrected the targets from the standard input. A URL without `http://` and with a page name (e.g. `www.site.com/index.php?id=1`) was sent to a wrong host.
+* Corrected the blind dumps when the target sometimes answers with a wrong page (e.g. a login or an error page from one server behind a load balancer). Such an answer gave wrong characters without a warning.
+* With `--charset`, a character outside of that charset is now shown as `?`. Before, the value was cut there and stored as complete.
+* Corrected rows with mixed data on Oracle (error-based). For example, `--passwords` could show a user with the password hash of another user.
+* Corrected dumping on Microsoft SQL Server: `timestamp` columns, exact `float` values, columns with different collations, long texts with emoji, and wrong or invented rows in tables without a unique column.
+* Tables and columns with `%`, `@`, `$`, a backslash or an apostrophe in their names can now be dumped.
+* Corrected PostgreSQL's `bytea` values in SQLite dumps (`--dump-format=SQLITE`).
+* Corrected the UNION dumps of smaller tables when the server cuts long responses. Rows were lost without a warning.
+* Corrected `--os-cmd` on H2. Command was run again with each request of the blind technique.
+* Corrected the data retrieved with the error-based technique on H2 (doubled backslashes and quotes).
+* Corrected the detection on pages with changing numbers next to the affected content.
+* Corrected the injections in cookies. sqlmap now checks if the target decodes the cookie values. If it does not, sqlmap turns off the URL encoding for them.
+* Corrected the detection on pages with a random text (e.g. advertisements or CSRF tokens), and on pages where the only difference is a single digit.
+* Corrected the detection of ORDER BY and GROUP BY injections on Apache Derby, CrateDB, HSQLDB, MonetDB, and Trino.
+* Corrected the switch `--nosql` for MongoDB (`$where`), Solr, Cassandra, and newer Lucene versions.
+* Made the retrieval work on unreliable servers. sqlmap repeats a request that comes back with a temporary server error, or with an empty or cut response, and waits longer between the attempts to reconnect. Such responses gave wrong data before.
+* sqlmap now notices when the target stops giving the right answers during the retrieval (e.g. an expired session or blocked access). It waits for the target to recover, or stops with a message. Before, it continued with wrong data. Run it again to continue from the same place.
+* Corrected the error-based retrieval of long values with non-ASCII characters. Parts of them were missing.
+* Corrected IBM DB2. The time-based technique took it for Oracle, the blind technique mixed up the rows of a table, and the values of binary, XML and long columns were wrong or missing. sqlmap now also has its own time-based payloads for it.
+* sqlmap no longer takes 16-digit numbers (e.g. payment cards) for Oracle password hashes.
+* Corrected Sybase. Custom queries and `--where` failed on it, times came without seconds, and money values were rounded to 2 decimals.
+* Corrected Informix. A column with a name such as `name` was dumped as that same word in every row, the blind technique skipped rows of larger tables, long values were cut at 2048 characters, and `--count`, `--start`, `--stop`, `--where` and custom queries failed. Views are now listed too. The content of TEXT, BYTE, CLOB and BLOB columns can't be read with a query there, so sqlmap shows only that there is a value.
+* Corrected the time-based technique on Firebird 3, and the queries with non-ASCII characters on Firebird 3 and 4.
+* Corrected a hang on Ctrl-C with Python 3.14.
+* sqlmap now turns off an attached debugger, profiler, or coverage tool (`sys.monitoring`) at the start, because with one attached, CPython can corrupt the local variables. When sqlmap crashes with the experimental Python JIT compiler on, it asks to run again without it.
+* The crash report now shows the CPU and the JIT or free-threading mode of the interpreter. sqlmap also warns about the Vmin Shift instability of Intel 13th and 14th generation CPUs.
+* Corrected Microsoft Access, now tested on a real one: NULL and blank values were swapped, long and non-ASCII values were damaged, and the UNION technique needed a readable system table. sqlmap now looks for a usable table itself (`--union-from` still sets it).
+* Corrected the dumps on DBMSes without row numbers (e.g. Microsoft Access) and with `--force-pivoting`. Duplicate rows, and rows without a unique column, were lost.
+* Corrected the injection into the values of INSERT and UPDATE. Some of its boundaries were not valid SQL until sqlmap knew the back-end DBMS.
+* Corrected the option `--dbms`. An error message from the target could override it. Also, SAP HANA errors were reported as SAP MaxDB.
+* Corrected the connections made in advance. sqlmap could use one that the server had already closed, and then report that it cannot connect.
+* Corrected SAP MaxDB, now tested on a real one: `--tables` and the dumps cover all schemas, LONG and BYTE columns can be dumped (UNION), underscores and non-ASCII characters are kept, and `--hostname` works.
+* Corrected the dumps of columns with short uppercase names (e.g. `A`) on DBMSes without row numbers and with `--force-pivoting`. The values came back blank or wrong.
+* When the column names can't be read, the option `-C` now makes sqlmap check only the given columns.
+* Corrected `SELECT *` in custom queries with `UNION`, `USING`, `NATURAL JOIN`, or `ORDER BY` with a column number.
+* Corrected `--comments` on Microsoft SQL Server and `--users` on HSQLDB. They found nothing.
+* An SQLite dump (`--dump-format=SQLITE`) made in parts with `--start` and `--stop` now keeps the earlier parts.
+* Corrected the UNION dumps with `--no-cast` when there are NULL values. The columns were shifted (MySQL), or the rows were missing (H2, HSQLDB, and Firebird).
+* The blind techniques now also notice when the target starts to answer everything with TRUE (e.g. an expired session). Before, sqlmap could retrieve junk without an end.
+* The user names with an apostrophe (e.g. `O'Brien`) now work with `--passwords`, `--privileges`, `--roles`, and `--is-dba`.
+* Corrected the UNION query technique on Oracle when the columns use the national character set (e.g. `NVARCHAR2`). sqlmap reported such a parameter as not injectable.
+* Corrected rare wrong values with the UNION query technique. sqlmap could take the start of a value (e.g. `xxx`) for its own cut-off marker.
+* Corrected the switch `--browser` on macOS (the browser could wait for the system keychain) and on Linux without a desktop session.
+* Corrected the switch `--timeless` on Python 2 with SQLite. It always went back to the usual time-based technique.
+* Corrected the non-SQL techniques (e.g. `--nosql`, `--ldap`) for targets with an empty page as the true or false response.
+* Corrected the replacing of values with quotes, comments or CDATA sections before the injection mark (`*`) in JSON and XML bodies.
+* Corrected the custom queries with PostgreSQL strings such as `$$a;b$$` and `E'it\'s'`.
+* Corrected the boolean-based blind detection for short pages that show DBMS errors. sqlmap sometimes rejected a real injection as a false positive.
+* Corrected the check for false positives. sqlmap skipped it when a blind technique was found together with a generic UNION query.
+* Corrected the switch `--forms` for pages with a relative `<base href>` (e.g. `/app/`). sqlmap did not find any form on them.
+* Corrected a crash of the options `--os-shell` and `--os-cmd` on MySQL. It happened when sqlmap uploaded the file stager with a UNION query after a blind query.
+* Corrected the start of the REST API server on macOS. It could take more than 30 seconds.
+
+## Changed behavior
+
+* The option `-X` now sets the HTTP method, the same as `--method`. Its old function (the identifiers that sqlmap must not enumerate) is now in the option `--exclude`.
+* Removed the switches `--keep-alive` and `--predict-output`. sqlmap now does both on its own.
+* The user interfaces `--gui` and `--tui` are rewritten. `--gui` is now a web page that is served locally. It asks for a token.
+* The names of the databases, tables, and columns now keep their letter case. On Oracle, IBM DB2, Firebird, H2, and others, sqlmap still turns a name like `-T users` into upper case, but a quoted one (e.g. `-T '"MyTable"'`) is used as it is.
+* The error-based and the blind dumps now send one or two more requests for each table. They use them to find a safe order of the rows.
+* The option `-D` now works like the statement `USE` for custom queries (`--sql-query`, `--sql-shell`, and `--sql-file`). A table name without a database is taken from that database, if the table exists there.
+* A GET request with a body (e.g. from `-r`) is now really sent as GET. Before, it went out as POST.
+* The headers `Content-Length` and `Transfer-Encoding` given with `-H` or `--headers` are now ignored. sqlmap sets them on its own.
+* The options `--auth-type` and `--auth-cred` now override the credentials from the URL.
+* JSON and XML values with the same name are now all tested. The second one is shown as (e.g.) `JSON #2 id`.
+* Names with special characters (e.g. `Price (USD)`), reserved words, and quotes can now be dumped.
+* The options `--skip`, `--param-exclude`, `--param-del`, and `-p` now also apply to the non-SQL switches (e.g. `--nosql`).
+* The options `--user-agent`, `--referer`, `--host`, and `--cookie` now override the values from the request file (`-r`) or from the log (`-l`).
+* The REST API no longer accepts the options `--preprocess`, `--postprocess`, and `--auth-refresh`, and it no longer accepts a path to a tamper script. All of them run local code.
+* The switches `--http2` and `--chunked` can no longer be used together.
+* WebSocket connections now go through the HTTP proxy (`--proxy`).
+* The option `--timeout` now also applies to SOCKS proxies and to Tor.
+* With the option `-p`, sqlmap no longer tests the URL itself when the target has no other parameters (e.g. `-p uid` for a cookie).
+* The time-based payloads for SQLite no longer use `RANDOMBLOB()`. Each delayed request took more than 1.5 GB of memory on the target. The new ones need SQLite 3.8.3 (2014) or newer. The detection takes a minute longer, because the delay is now close to the value of `--time-sec`.
+* With `--auth-type=basic`, sqlmap now sends the credentials with each request, the same as curl. It no longer waits for the target to ask for them.
+* The value given to `--eval` for a JSON parameter is now escaped automatically.
+* The tamper script `space2mysqlblank` no longer uses the character `%A0`, and the tamper script `least` now uses `!=`.
+* A session of a target on a port other than 80 or 443 from an older version is not resumed. The target is tested again.
+* The lines of a multipart body from a request file (`-r`) are now always sent with CRLF ends.
+
+## Quality
+
+* Added a unit test suite. It has more than 120 modules, and it runs on Python 2 and Python 3.
+* Added Pyflakes and more self-test stages to the CI/CD pipeline.
+* Added `doc/ARCHITECTURE.md`.
+* The automatic tests now also run sqlmap against real MySQL, PostgreSQL, Microsoft SQL Server, and Oracle servers.
+
+# Version 1.10 (2026-01-01)
+
+* [View changes](https://github.com/sqlmapproject/sqlmap/compare/1.9...1.10)
+* [View issues](https://github.com/sqlmapproject/sqlmap/milestone/11?closed=1)
+
+# Version 1.9 (2025-01-02)
+
+* [View changes](https://github.com/sqlmapproject/sqlmap/compare/1.8...1.9)
+* [View issues](https://github.com/sqlmapproject/sqlmap/milestone/10?closed=1)
+
+# Version 1.8 (2024-01-03)
+
+* [View changes](https://github.com/sqlmapproject/sqlmap/compare/1.7...1.8)
+* [View issues](https://github.com/sqlmapproject/sqlmap/milestone/9?closed=1)
+
+# Version 1.7 (2023-01-02)
 
 * [View changes](https://github.com/sqlmapproject/sqlmap/compare/1.6...1.7)
 * [View issues](https://github.com/sqlmapproject/sqlmap/milestone/8?closed=1)
@@ -170,7 +439,7 @@
 * Added support to properly read (`--read-file`) also binary files via PostgreSQL by injecting sqlmap new `sys_fileread()` user-defined function.
 * Updated active fingerprint and comment injection fingerprint for MySQL 5.1, MySQL 5.4 and MySQL 5.5.
 * Updated active fingerprint for PostgreSQL 8.4.
-* Support for NTLM authentication via python-ntlm third party library, http://code.google.com/p/python-ntlm/, `--auth-type NTLM`.
+* Support for NTLM authentication via python-ntlm third party library, https://code.google.com/p/python-ntlm/, `--auth-type NTLM`.
 * Support to automatically decode `deflate`, `gzip` and `x-gzip` HTTP responses.
 * Support for Certificate authentication, `--auth-cert` option added.
 * Added support for regular expression based scope when parsing Burp or Web Scarab proxy log file (`-l`), `--scope`.
@@ -186,7 +455,7 @@
 * Major code cleanup.
 * Added simple file encryption/compression utility, extra/cloak/cloak.py, used by sqlmap to decrypt on the fly Churrasco, UPX executable and web shells consequently reducing drastically the number of anti-virus software that mistakenly mark sqlmap as a malware.
 * Updated user's manual.
-* Created several demo videos, hosted on YouTube (http://www.youtube.com/user/inquisb) and linked from https://sqlmap.org/demo.html.
+* Created several demo videos, hosted on YouTube (https://www.youtube.com/user/inquisb) and linked from https://sqlmap.org/demo.html.
 
 # Version 0.8 release candidate (2009-09-21)
 
@@ -245,7 +514,7 @@
 
 # Version 0.6.3 (2008-12-18)
 
-* Major enhancement to get list of targets to test from Burp proxy (http://portswigger.net/suite/) requests log file path or WebScarab proxy (http://www.owasp.org/index.php/Category:OWASP_WebScarab_Project) 'conversations/' folder path by providing option -l <filepath>;
+* Major enhancement to get list of targets to test from Burp proxy (https://portswigger.net/suite/) requests log file path or WebScarab proxy (https://www.owasp.org/index.php/Category:OWASP_WebScarab_Project) 'conversations/' folder path by providing option -l <filepath>;
 * Major enhancement to support Partial UNION query SQL injection technique too;
 * Major enhancement to test if the web application technology supports stacked queries (multiple statements) by providing option `--stacked-test` which will be then used someday also by takeover functionality;
 * Major enhancement to test if the injectable parameter is affected by a time based blind SQL injection technique by providing option `--time-test`;
@@ -259,7 +528,7 @@
 * Minor enhancement to be able to specify extra HTTP headers by providing option `--headers`. By default Accept, Accept-Language and Accept-Charset headers are set;
 * Minor improvement to be able to provide CU (as current user) as user value (`-U`) when enumerating users privileges or users passwords;
 * Minor improvements to sqlmap Debian package files;
-* Minor improvement to use Python psyco (http://psyco.sourceforge.net/) library if available to speed up the sqlmap algorithmic operations;
+* Minor improvement to use Python psyco (https://psyco.sourceforge.net/) library if available to speed up the sqlmap algorithmic operations;
 * Minor improvement to retry the HTTP request up to three times in case an exception is raised during the connection to the target url;
 * Major bug fix to correctly enumerate columns on Microsoft SQL Server;
 * Major bug fix so that when the user provide a SELECT statement to be processed with an asterisk as columns, now it also work if in the FROM there is no database name specified;

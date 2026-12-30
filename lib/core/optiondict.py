@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 
 """
-Copyright (c) 2006-2024 sqlmap developers (https://sqlmap.org/)
+Copyright (c) 2006-2026 sqlmap developers (https://sqlmap.org)
 See the file 'LICENSE' for copying permission
 """
 
@@ -19,6 +19,9 @@ optDict = {
         "sessionFile": "string",
         "googleDork": "string",
         "configFile": "string",
+        "openApiFile": "string",
+        "openApiBase": "string",
+        "openApiTags": "string",
     },
 
     "Request": {
@@ -30,6 +33,9 @@ optDict = {
         "liveCookies": "string",
         "loadCookies": "string",
         "dropSetCookie": "boolean",
+        "browser": "boolean",
+        "http10": "boolean",
+        "http2": "boolean",
         "agent": "string",
         "mobile": "boolean",
         "randomAgent": "boolean",
@@ -39,6 +45,7 @@ optDict = {
         "authType": "string",
         "authCred": "string",
         "authFile": "string",
+        "authRefresh": "string",
         "abortCode": "string",
         "ignoreCode": "string",
         "ignoreProxy": "boolean",
@@ -62,6 +69,7 @@ optDict = {
         "safeReqFile": "string",
         "safeFreq": "integer",
         "skipUrlEncode": "boolean",
+        "skipXmlEncode": "boolean",
         "csrfToken": "string",
         "csrfUrl": "string",
         "csrfMethod": "string",
@@ -75,8 +83,8 @@ optDict = {
 
     "Optimization": {
         "optimize": "boolean",
-        "predictOutput": "boolean",
         "keepAlive": "boolean",
+        "noKeepAlive": "boolean",
         "nullConnection": "boolean",
         "threads": "integer",
     },
@@ -89,6 +97,7 @@ optDict = {
         "paramFilter": "string",
         "dbms": "string",
         "dbmsCred": "string",
+        "esperanto": "boolean",
         "os": "string",
         "invalidBignum": "boolean",
         "invalidLogical": "boolean",
@@ -98,6 +107,7 @@ optDict = {
         "prefix": "string",
         "suffix": "string",
         "tamper": "string",
+        "proof": "boolean",
     },
 
     "Detection": {
@@ -107,6 +117,7 @@ optDict = {
         "notString": "string",
         "regexp": "string",
         "code": "integer",
+        "lengths": "boolean",
         "smart": "boolean",
         "textOnly": "boolean",
         "titles": "boolean",
@@ -114,7 +125,23 @@ optDict = {
 
     "Techniques": {
         "technique": "string",
+        "disableStats": "boolean",
+        "nosql": "boolean",
+        "graphql": "boolean",
+        "ldap": "boolean",
+        "xpath": "boolean",
+        "ssti": "boolean",
+        "xxe": "boolean",
+        "xslt": "boolean",
+        "hql": "boolean",
+        "sparql": "boolean",
+        "odata": "boolean",
+        "jwt": "boolean",
+        "oobServer": "string",
+        "oobToken": "string",
         "timeSec": "integer",
+        "timeless": "boolean",
+        "multiBit": "boolean",
         "uCols": "string",
         "uChar": "string",
         "uFrom": "string",
@@ -139,6 +166,8 @@ optDict = {
         "getPasswordHashes": ("boolean", "Passwords"),
         "getPrivileges": ("boolean", "Privileges"),
         "getRoles": ("boolean", "Roles"),
+        "getLinks": "boolean",
+        "getAudit": "boolean",
         "getDbs": ("boolean", "Databases"),
         "getTables": ("boolean", "Tables"),
         "getColumns": ("boolean", "Columns"),
@@ -149,6 +178,7 @@ optDict = {
         "search": "boolean",
         "getComments": "boolean",
         "getStatements": "boolean",
+        "getProcs": "boolean",
         "db": "string",
         "tbl": "string",
         "col": "string",
@@ -228,15 +258,18 @@ optDict = {
         "googlePage": "integer",
         "harFile": "string",
         "hexConvert": "boolean",
+        "mineParams": "boolean",
         "outputDir": "string",
         "parseErrors": "boolean",
-        "postprocess": "string",
         "preprocess": "string",
+        "postprocess": "string",
         "repair": "boolean",
+        "reportJson": "string",
         "saveConfig": "string",
         "scope": "string",
         "skipHeuristics": "boolean",
         "skipWaf": "boolean",
+        "tablePrefix": "string",
         "testFilter": "string",
         "testSkip": "string",
         "timeLimit": "float",
@@ -249,8 +282,10 @@ optDict = {
         "beep": "boolean",
         "dependencies": "boolean",
         "disableColoring": "boolean",
+        "disableHashing": "boolean",
         "listTampers": "boolean",
         "noLogging": "boolean",
+        "noTruncate": "boolean",
         "offline": "boolean",
         "purge": "boolean",
         "resultsFile": "string",
@@ -264,10 +299,14 @@ optDict = {
     "Hidden": {
         "dummy": "boolean",
         "disablePrecon": "boolean",
+        "noHuffman": "boolean",
         "profile": "boolean",
         "forceDns": "boolean",
-        "murphyRate": "integer",
+        "jitter": "integer",
         "smokeTest": "boolean",
+        "fpTest": "boolean",
+        "payloadLint": "boolean",
+        "apiTest": "boolean",
     },
 
     "API": {
