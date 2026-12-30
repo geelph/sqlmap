@@ -12,15 +12,15 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Sync main branch with upstream
+      - name: Sync master branch with upstream
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh api --method POST "repos/${{ github.repository }}/merge-upstream" \
-            -f branch=main
+            -f branch=master
 
       - name: Notify on conflict
         if: failure()
         run: |
-          echo "同步失败：fork 的 main 与上游存在冲突，需要手动处理。" \
-          && echo "可本地执行：git remote add upstream https://github.com/sqlmapproject/sqlmap.git && git fetch upstream && git merge upstream/main"
+          echo "同步失败：fork 的 master 与上游存在冲突，需要手动处理。" \
+          && echo "可本地执行：git remote add upstream https://github.com/sqlmapproject/sqlmap.git && git fetch upstream && git merge upstream/master"
