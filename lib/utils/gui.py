@@ -27,17 +27,27 @@ from lib.core.settings import GUI_DEFAULT_PORT
 from lib.core.settings import IS_WIN
 from lib.core.settings import LOCALHOST
 from lib.core.settings import VERSION_STRING
-from lib.utils.ui import ADVISORY
+from lib.utils.flaws import FLAWS
+from lib.utils.flaws import SQL
+from lib.utils.remedy import LANGUAGES
+from lib.utils.ui import createAssessment
 from lib.utils.ui import createReport
 from lib.utils.ui import Engine
+from lib.utils.ui import forgetTarget
 from lib.utils.ui import getHistory
+from lib.utils.ui import getTicket
 from lib.utils.ui import getTampers
+from lib.utils.ui import LOGINS
 from lib.utils.ui import UIException
 from thirdparty import six
+from thirdparty.bottle.bottle import BaseRequest
 from thirdparty.bottle.bottle import Bottle
 from thirdparty.bottle.bottle import HTTPResponse
 from thirdparty.bottle.bottle import request
 from thirdparty.six.moves import socketserver as _socketserver
+
+# Maximum size of the request body (in bytes)
+MAX_BODY_SIZE = 16 * 1024 * 1024
 
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=UTF-8"),
@@ -105,6 +115,7 @@ class Tokens(object):
 
 def createApp(engine, tokens):
     app = Bottle()
+    BaseRequest.MEMFILE_MAX = MAX_BODY_SIZE                                    # Note: default one (100 KB) is too small for pasted requests and lists of targets
 
     def _json(value, status=200):
         headers = dict(SECURITY_HEADERS)
@@ -125,7 +136,7 @@ def createApp(engine, tokens):
                 except UIException as ex:
                     return _json({"error": getSafeExString(ex)}, 400)
                 except HTTPResponse as ex:                                 # Note: e.g. malformed JSON
-                    return _json({"error": "invalid request"}, ex.status_code)
+                    return _json({"error": "too big (more than %d MB)" % (MAX_BODY_SIZE >> 20) if ex.status_code == 413 else "invalid request"}, ex.status_code)
                 except Exception as ex:
                     logger.debug("problem occurred while processing the GUI request ('%s')" % getSafeExString(ex))
                     return _json({"error": getSafeExString(ex)}, 500)
@@ -159,7 +170,7 @@ def createApp(engine, tokens):
 
     @_api("/api/init")
     def init(body):
-        return {"version": VERSION_STRING.split('/')[-1], "groups": engine.groups, "tampers": getTampers(), "history": getHistory(), "advisory": ADVISORY}
+        return {"version": VERSION_STRING.split('/')[-1], "groups": engine.groups, "tampers": getTampers(), "history": getHistory(), "flaws": [{"engine": _, "label": FLAWS[_]["label"], "name": FLAWS[_]["name"], "about": FLAWS[_]["about"]} for _ in FLAWS]}
 
     @_api("/api/parse")
     def parse(body):
@@ -171,7 +182,15 @@ def createApp(engine, tokens):
 
     @_api("/api/scan")
     def scan(body):
-        return {"id": engine.scan(body.get("options") or {}).id}
+        return {"id": engine.scan(body.get("options") or {}, body.get("looks")).id}
+
+    @_api("/api/open")
+    def open_(body):
+        return {"id": engine.open(body.get("id")).id}
+
+    @_api("/api/forget")
+    def forget(body):
+        forgetTarget(body.get("url"), body.get("data"), body.get("method"))
 
     @_api("/api/state")
     def state(body):
@@ -191,21 +210,28 @@ def createApp(engine, tokens):
                 "title": workspace.title,
                 "path": workspace.path,
                 "url": workspace.options.get("url"),
+                "data": workspace.options.get("data"),
                 "busy": any(_.ended is None and not (_.stopped and _.started is None) for _ in workspace.jobs),
                 "queued": workspace.jobs[0].status == "queued",
+                "started": workspace.jobs[0].started,
                 "vulnerable": any(_["injections"] for _ in model["targets"]),
+                "engines": [_ for _ in FLAWS if any((injection.get("engine") or SQL) == _ for target in model["targets"] for injection in target["injections"])],
+                "severity": (model["severity"] or {}).get("rating"),
+                "dbms": None if workspace.multiple else re.split(r" (?=[<>=\d(])", model["info"].get("DBMS") or model["info"].get("BACKEND") or "")[0] or None,
                 "state": model["outcome"]["state"],
-                "retrieved": any(_["loaded"] for tables in model["tables"].values() for _ in tables.values()),
+                "retrieved": any(_["loaded"] for tables in model["tables"].values() for _ in tables.values()) or bool(model["proof"]),
             })
 
             if workspace.id == body.get("id"):
-                jobs = [_ for _ in workspace.jobs if _.jobid == body.get("job")] or workspace.jobs[-1:]
+                current = workspace.current()
+                jobs = [_ for _ in workspace.jobs if _.jobid == (body.get("job") or (current or {}).get("id"))] or workspace.jobs[-1:]
                 retVal["active"] = {
                     "id": workspace.id,
+                    "version": workspace.version,
                     "options": workspace.options,
                     "multiple": workspace.multiple,
                     "jobs": [_.describe() for _ in workspace.jobs],
-                    "current": workspace.current(),
+                    "current": current,
                     "model": workspace.model(),
                     "log": {"job": jobs[0].jobid, "lines": jobs[0].log(int(body.get("last") or 0) if jobs[0].jobid == body.get("job") else 0)},
                 }
@@ -214,8 +240,12 @@ def createApp(engine, tokens):
 
     @_api("/api/<id_>/action")
     def action(body, id_):
-        arguments = dict((_, body[_]) for _ in ("db", "table", "columns", "where", "start", "limit", "value") if _ in body)
+        arguments = dict((_, body[_]) for _ in ("db", "table", "columns", "where", "start", "limit", "value", "fresh") if _ in body)
         return {"job": engine.get(id_).action(body.get("kind"), **arguments).jobid}
+
+    @_api("/api/<id_>/dismiss")
+    def dismiss(body, id_):
+        engine.get(id_).dismiss(body.get("db"), body.get("table"))
 
     @_api("/api/<id_>/rows")
     def rows(body, id_):
@@ -225,6 +255,16 @@ def createApp(engine, tokens):
     @_api("/api/<id_>/file")
     def file_(body, id_):
         return {"content": encodeBase64(engine.get(id_).file(body.get("job")), binary=False)}
+
+    @_api("/api/assessment")
+    def assessment(body):
+        if body.get("ids"):
+            content, failed = engine.assess(body["ids"])
+            return {"content": content, "failed": failed}
+        workspaces = [_ for _ in engine.workspaces if _.jobs[0].status not in ("queued", "running", "stopping")]
+        if not workspaces:
+            raise UIException("nothing is finished yet")
+        return {"content": createAssessment(workspaces)}
 
     @_api("/api/<id_>/report")
     def report(body, id_):
@@ -244,7 +284,21 @@ def createApp(engine, tokens):
 
     @_api("/api/<id_>/stop")
     def stop(body, id_):
-        engine.get(id_).stop()
+        engine.get(id_).stop(body.get("job"))
+
+    @_api("/api/<id_>/login")
+    def setLogin(body, id_):
+        engine.get(id_).login = body["value"] if body.get("value") in LOGINS else None
+        engine.get(id_).save()
+
+    @_api("/api/<id_>/language")
+    def setLanguage(body, id_):
+        engine.get(id_).language = body["value"] if body.get("value") in LANGUAGES else None
+        engine.get(id_).save()
+
+    @_api("/api/<id_>/remedy")
+    def remedy(body, id_):
+        return {"content": getTicket(engine.get(id_))}
 
     @_api("/api/<id_>/close")
     def close(body, id_):

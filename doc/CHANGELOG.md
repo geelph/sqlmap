@@ -71,11 +71,15 @@
 * Added PostgreSQL command execution through a PL extension.
 * Added the running of non-query statements without stacked queries through a gadget. On PostgreSQL, when the `dblink` extension is there and the current user can run it, `--sql-query`, `--file-write`, `--os-cmd`, and `--os-shell` now work from a plain (e.g. boolean-based) injection point.
 * Added file read and file write support for SQLite through the `fileio` extension functions `readfile` and `writefile`.
+* Added file write support for SQLite without that extension. With stacked queries, `--file-write` puts the content inside a new SQLite database file, which is enough for PHP code.
+* Added file write support for PostgreSQL without stacked queries and without the `dblink` extension. The switch `--file-read` without stacked queries now also reads files outside the data directory on PostgreSQL 9.4 to 10.
+* Added file read support for HSQLDB and DuckDB.
+* Added error signatures for PostgreSQL, MySQL, TiDB, and Informix messages that do not carry the name of the driver.
 * Added the data access and the security type of a routine to the output of `--procs` on MySQL and PostgreSQL, so a routine that runs as its definer or that modifies data stands out.
 * Added stacked query payloads for Microsoft SQL Server and Sybase that carry no semicolon, so a filtered semicolon alone no longer hides the technique.
 * Added the error signatures that tell the MySQL and the PostgreSQL forks apart: Doris, StarRocks, CockroachDB, YugabyteDB, OpenGauss, DuckDB, and Trino. These forks keep the wording of the engine that they come from, so only a leaked driver package or an engine-internal source reference gives them away.
 * Made the fingerprinting payloads friendlier to a WAF, so the version detection survives where it used to get blocked.
-* Added the tamper scripts `blindbinary`, `castprefix`, `dollarquote`, `infoschema2innodb`, `mid2leftright`, `mssqlnosemicolon`, `odbcbrace`, `oraclequote`, `quote2ltat`, `sign`, `sleep2hex`, `uniontable`, `unionvalues`, and `unionvaluesrow`.
+* Added the tamper scripts `blindbinary`, `bodypadding` (hides the payload behind 128 KB of junk data, because many WAFs check only the start of a request body), `castprefix`, `dollarquote`, `infoschema2innodb`, `mid2leftright`, `mssqlnosemicolon`, `odbcbrace`, `oraclequote`, `quote2ltat`, `sign`, `sleep2hex`, `uniontable`, `unionvalues`, and `unionvaluesrow`.
 
 ## Fewer dependencies
 
@@ -219,13 +223,37 @@
 * Corrected the option `--report-json` and the REST API for runs with more results of the same kind. Only the last dumped table (or SQL query) was kept.
 * Corrected the reported request body (`--report-json` and the REST API) when it is JSON, XML, or similar. It was left out.
 * Corrected the log file of a target scanned through the REST API or `--gui`. It holds the same readable text as after a normal run, instead of raw Python data.
+* Corrected the option `--crawl-exclude`. The excluded pages (e.g. 'logout') were not crawled, but they were still tested.
+* A run started by `--gui` or `--tui` stops when the user interface is killed.
+* sqlmap warns when the tested page asks for a login.
+* Corrected the options `--sql-query` and `--sql-shell` for a column that does not exist. sqlmap tried to retrieve each of the rows, with thousands of requests. It now stops after a few of them and gives a warning.
+* Corrected the option `-T` for a table with a quoted word inside of its name (e.g. `it's "quoted" table`). The quotes were removed.
+* sqlmap opens the original page once more when it found nothing. It warns when the page is not the same any more (e.g. the session expired, or the target blocks the requests). `--gui` and `--tui` do not show such a scan as a clean one.
+* Corrected the switch `--flush-session` in `--gui` and the REST API when the target is down. The stored data was lost. sqlmap now clears it only after the target responds.
+* Corrected the stop of a run started by the REST API or `--gui`. It keeps the rows that it already retrieved. The rows have no gaps, also with several threads and for large tables. When a run has many targets, the stop does not continue with the next one.
+* Corrected the switch `--search` with `--exclude-sysdbs` for Oracle and other DBMSes with many system schemas. The requests were too long for the web server. The search also ignores the letter case on more DBMSes.
 * Corrected the start of the REST API server on macOS. It could take more than 30 seconds.
+* Corrected the options `--string`, `--not-string` and `--regexp` when the match is only in the response headers (e.g. `--string "Location: /home"`). sqlmap did not find the injection when the pages were otherwise the same.
+* Corrected the time-based `RLIKE` payloads for MySQL. In a `DELETE` or `UPDATE` statement they could match all rows of the table.
+* Corrected the switch `--ssti`. sqlmap named some template engines wrong (e.g. EJS as ERB), and it could tell that a command was run when it was not.
+* The switch `--ssti` now also knows Tornado, Smarty, EJS, Eta, Lodash, Underscore, doT and Nunjucks. It also finds the injection inside of an existing expression (e.g. `{{ "Hello " + "VALUE" }}`).
+* The switch `--xxe` with `--file-read` can now read a file through a local DTD also from PHP with a newer libxml, without a connection to the outside.
+* sqlmap now finds the time-based injection in the text values of the `INSERT` and `UPDATE` statements for MySQL (e.g. a logged `User-Agent`) at the default level.
+* The option `--csrf-token` now also refreshes a token that a cookie carries and a request header sends back, such as the cookie `XSRF-TOKEN` with the header `X-XSRF-TOKEN` (Laravel, Angular, Axios) or `csrftoken` with `X-CSRFToken` (Django).
+* The option `-d` now runs the SQLite statements `ATTACH DATABASE` and `DETACH DATABASE`. Before, they failed with a syntax error.
 
 ## Changed behavior
 
 * The option `-X` now sets the HTTP method, the same as `--method`. Its old function (the identifiers that sqlmap must not enumerate) is now in the option `--exclude`.
 * Removed the switches `--keep-alive` and `--predict-output`. sqlmap now does both on its own.
-* The user interfaces `--gui` and `--tui` are rewritten. `--gui` is now a web page that is served locally. It asks for a token.
+* The user interfaces `--gui` and `--tui` are rewritten. `--gui` is now a web page that is served locally. It asks for a token. It gives a CVSS score with the reason for each metric, and it counts only what the scan has shown. It also shows how to fix the flaw: the vulnerable statement, the vulnerable and the fixed code in the language of the site, and the further steps. One click checks if the flaw is fixed. All of that also works for the flaws other than SQL injection (e.g. LDAP injection, template injection, XXE, or a weak JSON Web Token), and one scan can look for several of them. `--gui` also opens recorded traffic (HAR, Burp) and OpenAPI specifications, asks which of the hosts and requests to test, and makes one report on all of the targets.
+* `--gui` and `--tui` store each scan (the results, the log, the date and the version). A stored scan can be opened and reported at any time, without a new request to the target. A finding stays, with its date, also when a later scan does not find it. The files are in the directory `.scans` of the output directory, only the current user can read them, and they hold the used options (e.g. cookies) and the retrieved data. A target can be forgotten, and `--purge` removes everything.
+* `--gui` tells during the scan that the page asks for a login. It also shows the requests and responses of the proof, and a click on the row number shows the whole row.
+* The check for a fixed flaw in `--gui` now says 'Not found anymore', because a filter can hide the flaw too. It says 'Couldn't tell' when the page looks different, asks for a login, or refuses the requests.
+* 'Reload' in `--gui` now reads the rows from the target again, instead of the stored ones. A filter no longer throws away the whole table that is already there. The results of a custom SQL query keep their columns apart, also when a value has a comma.
+* The switch `--flush-session` no longer deletes the results of the previous targets from the same host in the same run (e.g. with `-m`). In `--gui`, `--tui` and the REST API it clears only the current page, and not the whole host.
+* With several targets, sqlmap no longer skips the other forms of a page (e.g. a POST request) after it has found an injection in one of them.
+* The option `--report-json` and the REST API now also contain the findings and the data of the non-SQL switches (e.g. `--nosql`).
 * The names of the databases, tables, and columns now keep their letter case. On Oracle, IBM DB2, Firebird, H2, and others, sqlmap still turns a name like `-T users` into upper case, but a quoted one (e.g. `-T '"MyTable"'`) is used as it is.
 * The error-based and the blind dumps now send one or two more requests for each table. They use them to find a safe order of the rows.
 * The option `-D` now works like the statement `USE` for custom queries (`--sql-query`, `--sql-shell`, and `--sql-file`). A table name without a database is taken from that database, if the table exists there.

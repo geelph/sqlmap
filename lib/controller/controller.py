@@ -20,6 +20,7 @@ from lib.controller.checks import checkJWT
 from lib.controller.checks import checkNullConnection
 from lib.controller.checks import checkSqlInjection
 from lib.controller.checks import checkStability
+from lib.controller.checks import checkUnchanged
 from lib.controller.checks import checkWaf
 from lib.controller.checks import heuristicCheckSqlInjection
 from lib.core.agent import agent
@@ -84,6 +85,7 @@ from lib.core.settings import WAF_BLOCK_HTTP_CODES
 from lib.core.settings import WAF_BYPASS_MAX_TRIALS
 from lib.core.target import initTargetEnv
 from lib.core.target import setupTargetEnv
+from lib.core.target import storeMilestone
 from lib.utils.hash import crackHashFile
 
 def _selectInjection():
@@ -460,6 +462,7 @@ def start():
             parseTargetUrl()
 
             testSqlInj = False
+            requestKey = (conf.hostname, conf.port, conf.path, conf.method or (HTTPMETHOD.POST if conf.data else HTTPMETHOD.GET), tuple(re.findall(r"([^=&]+)=", conf.data or "")) or conf.data)  # Note: same page can have a number of different forms
 
             if PLACE.GET in conf.parameters and not any((conf.data, conf.testParameter)):
                 for parameter in re.findall(r"([^=]+)=([^%s]+%s?|\Z)" % (re.escape(conf.paramDel or "") or DEFAULT_GET_POST_DELIMITER, re.escape(conf.paramDel or "") or DEFAULT_GET_POST_DELIMITER), conf.parameters[PLACE.GET]):
@@ -469,8 +472,7 @@ def start():
                         testSqlInj = True
                         break
             else:
-                paramKey = (conf.hostname, conf.port, conf.path, None, None)
-                if paramKey not in kb.testedParams:
+                if requestKey not in kb.testedParams:
                     testSqlInj = True
 
             if testSqlInj and conf.hostname in kb.vulnHosts:
@@ -539,7 +541,7 @@ def start():
                         elif choice == 'Q':
                             break
                     else:
-                        pass
+                        logger.info(message)
 
                     infoMsg = "testing URL '%s'" % targetUrl
                     logger.info(infoMsg)
@@ -562,6 +564,8 @@ def start():
             if not any((conf.graphql,)) and not checkConnection(suppressOutput=conf.forms):
                 continue
 
+            storeMilestone()
+
             if conf.rParam and kb.originalPage:
                 kb.randomPool = dict(_ for _ in kb.randomPool.items() if isinstance(_[1], list))
 
@@ -579,8 +583,8 @@ def start():
                 from lib.utils.paraminer import mineParameters
                 mineParameters()
 
-            if any(conf.get(_) for _ in NONSQL_TECHNIQUES) and (conf.reportJson or conf.resultsFile):
-                singleTimeWarnMessage("'--report-json'/'--results-file' do not (yet) capture non-SQL technique (%s) findings, which are reported on the console only" % '/'.join("--%s" % _ for _ in NONSQL_TECHNIQUES))
+            if any(conf.get(_) for _ in NONSQL_TECHNIQUES) and conf.resultsFile:
+                singleTimeWarnMessage("'--results-file' does not (yet) capture non-SQL technique (%s) findings (Note: option '--report-json' does)" % '/'.join("--%s" % _ for _ in NONSQL_TECHNIQUES))
 
             if conf.graphql:
                 from lib.techniques.graphql.inject import graphqlScan
@@ -837,8 +841,7 @@ def start():
 
                                         if not readInput(msg, default='N', boolean=True):
                                             proceed = False
-                                            paramKey = (conf.hostname, conf.port, conf.path, None, None)
-                                            kb.testedParams.add(paramKey)
+                                            kb.testedParams.add(requestKey)
 
                                 if not injectable:
                                     warnMsg = "%sparameter '%s' does not seem to be injectable" % ("%s " % paramType if paramType != parameter else "", parameter)
@@ -862,6 +865,8 @@ def start():
                             errMsg += ". You are advised to rerun with '%s'" % ' '.join(advice)
                     raise SqlmapNoneDataException(errMsg)
                 else:
+                    checkUnchanged()
+
                     errMsg = "all tested parameters do not appear to be injectable."
 
                     if conf.level < 5 or conf.risk < 3:

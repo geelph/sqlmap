@@ -60,6 +60,7 @@ from lib.core.settings import ACCESS_UNION_CHUNK_LENGTH
 from lib.core.settings import DUMP_SCALAR_REGEX
 from lib.core.settings import JSON_AGG_CHUNK_ROWS
 from lib.core.settings import MAX_BUFFERED_PARTIAL_UNION_LENGTH
+from lib.core.settings import MAX_FAILED_ROWS
 from lib.core.settings import SQL_SCALAR_REGEX
 from lib.core.settings import TURN_OFF_RESUME_INFO_LIMIT
 from lib.core.threads import getCurrentThreadData
@@ -679,6 +680,9 @@ def unionUse(expression, unpack=True, dump=False):
                                 warnMsg += "could not be retrieved%s" % (" (e.g. because of switch '--no-cast' and NULL values)" if conf.noCast else ". You are advised to retrieve fewer columns at once (option '-C')" if dump else "")
                                 singleTimeWarnMessage(warnMsg)
 
+                                if not kb.dumpTable and threadData.shared.counter >= MAX_FAILED_ROWS and not threadData.shared.buffered and not threadData.shared.value:
+                                    break
+
                     runThreads(numThreads, unionThread)
 
                     if conf.verbose == 1:
@@ -692,7 +696,7 @@ def unionUse(expression, unpack=True, dump=False):
                     logger.warning(warnMsg)
 
                 finally:
-                    for _ in sorted(threadData.shared.buffered):
+                    for _ in (() if abortedFlag and conf.api and kb.dumpTable else sorted(threadData.shared.buffered)):  # Note: next page of rows continues after the last retrieved one, hence there must be no gaps
                         if _[1] not in (None, [[]]):
                             threadData.shared.value.extend(arrayizeValue(_[1]))
                     value = threadData.shared.value

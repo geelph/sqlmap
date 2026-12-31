@@ -28,9 +28,11 @@ from lib.core.exception import SqlmapSystemException
 from lib.core.settings import CONSOLE_LOG_LEVEL
 from lib.core.settings import UNICODE_ENCODING
 from lib.core.settings import VERSION_STRING
-from lib.utils.ui import ADVISORY
+from lib.utils.remedy import renderRemedy
+from lib.utils.flaws import SQL
 from lib.utils.ui import AUDIT_LABELS
 from lib.utils.ui import createReport
+from lib.utils.ui import describeFlaw
 from lib.utils.ui import DEFAULT_LIMIT
 from lib.utils.ui import Engine
 from lib.utils.ui import getFacts
@@ -398,9 +400,9 @@ class Tui(object):
         common = "F10 quit   %s   n new%s" % ("x stop" if busy else "Tab view", "   w next scan" if len(self.engine.workspaces) > 1 else "")
 
         if self.tab == 0:
-            return "%s   Up/Down scroll%s" % (common, "   r continue" if self.scan().status == "stopped" else "   r scan deeper   s report" if self.failed() else "" if busy else "   p prove   s report")
+            return "%s   Up/Down scroll%s" % (common, "   r continue" if self.scan().status == "stopped" else "   r scan deeper   s report" if self.failed() else "" if busy else "   p prove   s report   r scan again" if self.workspace.model()["sql"] else "   s report   r scan again")
         elif self.tab == 1 and self.focus == "grid":
-            return "arrows move   g more rows   a all rows   f where   e export   Enter show value   Esc tables"
+            return "arrows move   g more rows   a all rows   f where   k crack hashes   e export   Enter show value   Esc tables"
         elif self.tab == 1:
             return "%s   Enter open   g rows   c count   / filter" % common
         elif self.tab == 2:
@@ -535,8 +537,8 @@ class Tui(object):
             for index, item in enumerate(self.history[:bottom - y]):
                 y += 1
                 selected = self.row == len(rows) + index
-                self.put(y, 2, item["url"], "select" if selected else None, min(width - 24, getConsoleLength(item["url"])))
-                self.put(y, width - 20, "%d dumped" % item["dumps"] if item["dumps"] else "", "muted", 18)
+                self.put(y, 2, item["url"], "select" if selected else None, min(width - 38, getConsoleLength(item["url"])))
+                self.put(y, width - 34, "%s  %s" % (time.strftime("%Y-%m-%d", time.localtime(item.get("found") or item["time"])), (item.get("flaw") or "vulnerable") if item["vulnerable"] else ""), "bad" if item["vulnerable"] else "muted", 32)
 
     def keyNew(self, kind, key):
         rows = self.rowsNew()
@@ -567,6 +569,11 @@ class Tui(object):
                     rows[self.row][3](-1 if key == curses.KEY_LEFT else 1)
             elif key not in (curses.KEY_LEFT, curses.KEY_RIGHT):
                 item = self.history[self.row - len(rows)]
+                if item.get("scans"):                                      # Note: nothing gets sent to the target
+                    self.workspace = self.engine.open((next((_ for _ in item["scans"] if _["engines"]), None) or item["scans"][0])["id"])
+                    self.resetWork()
+                    self.show("work")
+                    return
                 self.resetNew(item["url"])
                 if item["data"]:
                     self.manual["data"] = item["data"]
@@ -738,12 +745,7 @@ class Tui(object):
         if len(found) > 1:
             title = "%d vulnerable targets" % len(found)
         elif found:
-            names = []
-            for injection in found[0]["injections"]:
-                name = injection.get("parameter") or injection.get("place") or "?"
-                if name not in names:
-                    names.append(name)
-            title = "%s is injectable" % ", ".join(names)
+            title = describeFlaw(model)
         else:
             title = "Looking for a way in..." if busy else "Stopped" if scan.stopped else "Connected" if self.usable(model) else {"failed": "Not tested", "inconclusive": "Inconclusive"}.get(model["outcome"]["state"], "Nothing found")
 
@@ -764,9 +766,9 @@ class Tui(object):
             if self.workspace.multiple:
                 lines.append([("[%s] " % "abcdefghij"[index] if index < 10 else "    ", "accent"), (target["url"], "bold")])
             for injection in target["injections"]:
-                lines.append([("%s " % (injection.get("parameter") or "-"), "bad"), ("(%s)" % injection.get("place"), "muted")])
+                lines.append([("%s " % (injection.get("parameter") or "-"), "bad"), ("(%s)" % injection.get("place"), "muted")] + ([("  %s" % injection["name"], "bold")] if injection.get("engine") else []))
                 for technique in injection.get("data") or []:
-                    lines.append([("  %-22s" % technique.get("technique"), "bold"), (technique.get("title") or "", None)])
+                    lines.append([("  %-22s " % technique.get("technique"), "bold"), (technique.get("title") or "", None)])
                     lines.extend([[("    %s" % _, "accent")] for _ in wrapText(technique.get("payload") or "", width - 8)])
                 lines.append([])
 
@@ -777,17 +779,31 @@ class Tui(object):
 
         if found and not busy:
             lines.append([("How to fix it", "bold")])
-            for item in ADVISORY["fix"]:
+            if model["remedy"]:
+                lines.extend([[("  %s" % _, None)] for line in renderRemedy(model["remedy"]).split("\n") for _ in wrapText(line, width - 6) or [""]])
+                lines.append([])
+            for item in model["advisory"]["fix"]:
                 lines.extend([[("%s %s" % ("  " if i else " -", _), None)] for i, _ in enumerate(wrapText(item, width - 8))])
             lines.append([])
 
         if model["audit"] and not busy:
             lines.append([("What was tested", "bold")])
-            lines.extend([[("  %-22s" % _["name"], None), ("%-14s" % _["place"], "muted"), (AUDIT_LABELS[_["status"]], {"injectable": "bad", "clean": "good"}.get(_["status"], "muted"))] for _ in model["audit"]])
+            lines.extend([[("  %-22s" % _["name"], None), ("%-14s" % _["place"], "muted"), (AUDIT_LABELS[_["status"]], {"injectable": "bad", "clean": "good"}.get(_["status"], "muted"))] + ([("  (%s)" % ", ".join("%s: %s" % (check["label"], AUDIT_LABELS[check["status"]]) for check in _["checks"]), "muted")] if any(check["engine"] != SQL for check in _["checks"]) else []) for _ in model["audit"]])
+            lines.append([])
+
+        for note in model["notes"]:
+            lines.extend([[(_, "muted")] for _ in wrapText("%s. %s" % (note["title"], note["text"]), width - 4)])
+
+        for hint in model["hints"]:
+            lines.append([("Could be %s too%s. " % (hint["name"], " (parameter %s)" % hint["parameter"] if hint["parameter"] else ""), "accent"), ("Press c to check it", "good")])
+
+        if model["hints"] or model["notes"]:
             lines.append([])
 
         if found and self.workspace.multiple:
             lines.append([("Press a letter to explore the target", "muted")])
+        elif found and not model["sql"] and not busy:
+            lines.append([("Press 2 for the retrieved data%s, s to save a report" % (", 3 for files and commands (<file or !command)" if model["abilities"] else ""), "good")])
         elif self.usable(model) and not busy:
             lines.append([("Press 2 to browse the data, 3 to run SQL, p to prove it, s to save a report", "good")])
         elif busy:
@@ -814,20 +830,25 @@ class Tui(object):
 
         if self.scrollKeys(key):
             return True
-        elif key == "p" and any(_["injections"] for _ in self.workspace.model()["targets"]):
+        elif key == "c" and self.workspace.model()["hints"]:
+            self.workspace.action("check", value=self.workspace.model()["hints"][0]["engine"])
+            return True
+        elif key == "p" and self.workspace.model()["sql"]:
             self.workspace.action("proof")
             return True
         elif key == "s" and self.scan().ended is not None:
             self.ask("Save report to", "sqlmap-report-%s-%s.html" % (re.sub(r"[^\w.-]+", "_", self.workspace.title), time.strftime("%Y-%m-%d")), self.saveReport)
             return True
-        elif key == "r" and (self.failed() or self.scan().status == "stopped"):
+        elif key == "r" and self.scan().ended is not None:
             options = dict(self.workspace.options)
             if self.scan().stopped:                                        # Note: picking up where it was left off
                 options.pop("flushSession", None)
                 options.pop("freshQueries", None)
-            else:
+            elif self.failed():
                 options.update(DEPTHS[2 if options.get("level", 1) >= 3 else 1][1])
-            self.workspace = self.engine.scan(options)
+            else:
+                options["flushSession"] = True
+            self.workspace = self.engine.scan(options, [_["engine"] for _ in self.workspace.model()["looks"]])
             self.resetWork()
             return True
         return False
@@ -1041,14 +1062,20 @@ class Tui(object):
                     self.node = nodes.index((db, None))
                 return True
 
-            if key in ("g", "a", "f", "e") and name:
+            if key in ("g", "a", "f", "e", "k") and name:
                 self.table = (db, name)
 
-        if key in ("g", "a", "f", "e") and self.table:
+        if key in ("g", "a", "f", "e", "k") and self.table:
             if key == "f":
                 self.ask("WHERE", self.where.get(self.table), self.setWhere)
             elif key == "e":
                 self.ask("Export to", "%s.csv" % re.sub(r"[^\w.-]+", "_", ".".join(_ for _ in self.table if _)), self.export)
+            elif key == "k":
+                info = model["tables"].get(self.table[0], {}).get(self.table[1], {})
+                if info.get("loaded"):
+                    self.workspace.action("crack", db=self.table[0], table=self.table[1], columns=info["selected"], where=info["where"], start=info["first"], limit=info["loaded"])
+                else:
+                    self.notify("Get the rows first")
             else:
                 self.getRows(key == "a")
             return True
@@ -1065,7 +1092,8 @@ class Tui(object):
             stream = six.StringIO()
             writer = csv.writer(stream)
             for row in [result["columns"]] + result["rows"]:
-                writer.writerow([(_ or "").encode(UNICODE_ENCODING) if six.PY2 else (_ or "") for _ in row])
+                row = [re.sub(r"\A(?=[=@\t\r]|[+-](?![\d .()-]*\Z))", "'", _ or "") for _ in row]     # Note: otherwise, value looking like a formula would be run by a spreadsheet
+                writer.writerow([_.encode(UNICODE_ENCODING) if six.PY2 else _ for _ in row])
             self.notify("Saved %d rows to '%s'" % (len(result["rows"]), self.save(filename, getUnicode(stream.getvalue()).replace("\r\n", "\n"))))
 
     # SQL
@@ -1082,6 +1110,8 @@ class Tui(object):
         for item in reversed(model["history"]):
             lines.append([({"sql": "SQL> ", "os": "OS> ", "file": "FILE> "}[item["kind"]], "accent"), (item["input"], "bold")])
             output = item["output"]
+            if item["kind"] == "file" and self.workspace.content(item["id"]) is not None:
+                output = self.workspace.content(item["id"])
             if not output:
                 text = {"queued": "waiting...", "running": "running..."}.get(item["status"]) or item["message"] or "no output"
                 lines.extend([[("  %s" % _, "muted")] for _ in wrapText(text, width - 6)])

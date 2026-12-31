@@ -2448,6 +2448,8 @@ def _setKnowledgeBaseAttributes(flushAll=True):
     kb.trueAnswers = 0
     kb.trueLength = None
     kb.mergeCookies = None
+    kb.milestone = None
+    kb.expandedColumns = None
     kb.mysqlUtf8mb4 = None
     kb.multiThreadMode = False
     kb.multibit = {}                    # per injection point: absent=untried, False=unusable, else the row channel profile
@@ -2547,6 +2549,7 @@ def _setKnowledgeBaseAttributes(flushAll=True):
         kb.browserPath = None
         kb.checkSitemap = None
         kb.crawledHosts = set()                            # hosts whose robots.txt / well-known paths were already probed
+        kb.flushed = set()                                 # already flushed (session and log) files
         kb.headerPaths = {}
         kb.keywords = set(getFileItems(paths.SQL_KEYWORDS))
         kb.lastCtrlCTime = None

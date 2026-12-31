@@ -949,7 +949,9 @@ def bisection(payload, expression, length=None, charsetType=None, firstChar=None
                 dataToStdout("[%s] [INFO] retrieved: %s" % (time.strftime("%X"), "_" * min(length, conf.progressWidth)))
                 dataToStdout("\r[%s] [INFO] retrieved: " % time.strftime("%X"))
             else:
-                dataToStdout("\r[%s] [INFO] retrieved: " % time.strftime("%X"))
+                dataToStdout("\r[%s] [INFO] retrieved: %s" % (time.strftime("%X"), filterControlChars(partialValue) if numThreads == 1 else ""))
+        elif conf.api and partialValue and numThreads == 1 and not showEta:
+            dataToStdout(filterControlChars(partialValue))
 
         def tryHint(idx):
             with kb.locks.hint:
@@ -1864,7 +1866,7 @@ def bisection(payload, expression, length=None, charsetType=None, firstChar=None
         infoMsg = "\r[%s] [INFO] retrieved: %s  %s\n" % (time.strftime("%X"), filterControlChars(finalValue), " " * retrievedLength)
         dataToStdout(infoMsg)
     else:
-        if conf.verbose in (1, 2) and not any((showEta, conf.api, kb.bruteMode)):
+        if conf.verbose in (1, 2) and not any((showEta, kb.bruteMode)):
             dataToStdout("\n")
 
         if (conf.verbose in (1, 2) and showEta) or conf.verbose >= 3:

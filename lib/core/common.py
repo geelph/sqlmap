@@ -2004,6 +2004,33 @@ def escapePostHintValue(value):
 
     return value
 
+def padPostBody(body, padding, delimiter):
+    """
+    Puts the padding (i.e. 'name=value') at the start of a POST body, in its detected (kb.postHint) syntax
+
+    >>> padPostBody("id=1", "a=b", '&')
+    'a=b&id=1'
+    >>> kb.postHint = POST_HINT.JSON; padPostBody('{"id": 1}', "a=b", '&') == '{"a": "b", "id": 1}'; kb.postHint = None
+    True
+    """
+
+    name, value = padding.split('=', 1)
+
+    if not kb.postHint or kb.postHint == POST_HINT.ARRAY_LIKE:
+        retVal = "%s%s%s" % (padding, delimiter, body)
+    elif kb.postHint in (POST_HINT.JSON, POST_HINT.JSON_LIKE):
+        quote = '"' if kb.postHint == POST_HINT.JSON else "'"
+        retVal = re.sub(r"\A(\s*\{)(?=\s*[^\s}])", lambda match: "%s%s%s%s: %s%s%s, " % (match.group(1), quote, name, quote, quote, value, quote), body)
+    elif kb.postHint in (POST_HINT.SOAP, POST_HINT.XML):
+        retVal = re.sub(r"\A(\s*(?:<\?xml.*?\?>)?)", lambda match: "%s<!--%s-->" % (match.group(1), value), body, flags=re.S)
+    else:
+        retVal = body
+
+    if retVal == body:
+        singleTimeWarnMessage("sqlmap can't put the junk data into this kind of a request body")
+
+    return retVal
+
 def expandAsteriskForColumns(expression):
     """
     If the user provided an asterisk rather than the column(s)
@@ -2042,6 +2069,7 @@ def expandAsteriskForColumns(expression):
             columns = list(columnsDict[conf.db][conf.tbl].keys())
             columns.sort()
             columnsStr = ", ".join(column for column in columns)
+            kb.expandedColumns = [unsafeSQLIdentificatorNaming(_) for _ in columns]
             expression = expression.replace('*', columnsStr, 1)
 
             infoMsg = "the query with expanded column name(s) is: "
@@ -4930,6 +4958,8 @@ def foldIdentificatorCase(names):
     'USERS,"userLogs"'
     >>> getText(foldIdentificatorCase('users, Order Items'))
     'USERS, Order Items'
+    >>> getText(foldIdentificatorCase('it"s "quoted" table'))
+    'it"s "quoted" table'
     >>> kb.forcedDbms = DBMS.MYSQL
     >>> getText(foldIdentificatorCase('users'))
     'users'
@@ -4947,7 +4977,7 @@ def foldIdentificatorCase(names):
                 # Note: names with a space or a hyphen are always created as quoted ones (i.e. in their original letter case)
                 return match.group(0).upper() if Backend.getIdentifiedDbms() in UPPER_CASE_DBMSES and not re.search(r"[\s-]", match.group(0)) else match.group(0)
 
-        retVal = re.sub(r"(?s)(?<![^,.\s])(\"(?:[^\"]|\"\")+\"|`(?:[^`]|``)+`|\[(?:[^\]]|\]\])+\])(?![^,.\s])|[^,.\s]+(?:[^\S\r\n]+[^,.\s\"`\[]+)*|[,.\s]+", _, names)
+        retVal = re.sub(r"(?s)(?<![^,.\s])(\"(?:[^\"]|\"\")+\"|`(?:[^`]|``)+`|\[(?:[^\]]|\]\])+\])(?![^,.\s])|[^,.\s]+(?:[^\S\r\n]+[^,.\s]+)*|[,.\s]+", _, names)
 
     return retVal
 
@@ -5088,6 +5118,21 @@ def isNullValue(value):
     """
 
     return hasattr(value, "upper") and value.upper() == NULL
+
+def isCsrfHeader(header, token):
+    """
+    Returns whether the HTTP header is the one used for sending back the anti-CSRF
+    token from the cookie of a similar name (e.g. Angular, Axios, Laravel and Django)
+
+    >>> isCsrfHeader("X-XSRF-TOKEN", "XSRF-TOKEN")
+    True
+    >>> isCsrfHeader("X-CSRFToken", "csrftoken")
+    True
+    >>> isCsrfHeader("X-Token", "csrftoken")
+    False
+    """
+
+    return header.lower().replace('_', '-') == "x-%s" % token.lower().replace('_', '-')
 
 def expandMnemonics(mnemonics, parser, args):
     """
@@ -5837,13 +5882,20 @@ def extractExpectedValue(value, expected):
 
     return value
 
+def _getHashDBKey(key):
+    """
+    Returns full key (i.e. unique for the current target) used for storing session data into HashDB
+    """
+
+    return '|'.join((str(_) if not isinstance(_, six.string_types) else _) for _ in (conf.hostname, "%s%s" % (conf.path.strip('/'), ":%s" % conf.port if conf.port not in (None, 80, 443) else "") if conf.path is not None else ("%s:%s" % (conf.port, conf.dbmsDb) if conf.direct else conf.port), key, getattr(conf.hashDB, "milestone", None) or HASHDB_MILESTONE_VALUE))  # Note: in case of direct connection, database (e.g. SQLite file) is part of the key (likewise the non-default port of the web server)
+
 def hashDBWrite(key, value, serialize=False):
     """
     Helper function for writing session data to HashDB
     """
 
     if conf.hashDB:
-        _ = '|'.join((str(_) if not isinstance(_, six.string_types) else _) for _ in (conf.hostname, "%s%s" % (conf.path.strip('/'), ":%s" % conf.port if conf.port not in (None, 80, 443) else "") if conf.path is not None else ("%s:%s" % (conf.port, conf.dbmsDb) if conf.direct else conf.port), key, HASHDB_MILESTONE_VALUE))  # Note: in case of direct connection, database (e.g. SQLite file) is part of the key (likewise the non-default port of the web server)
+        _ = _getHashDBKey(key)
         conf.hashDB.write(_, value, serialize)
 
 def hashDBRetrieve(key, unserialize=False, checkConf=False):
@@ -5854,7 +5906,7 @@ def hashDBRetrieve(key, unserialize=False, checkConf=False):
     retVal = None
 
     if conf.hashDB:
-        _ = '|'.join((str(_) if not isinstance(_, six.string_types) else _) for _ in (conf.hostname, "%s%s" % (conf.path.strip('/'), ":%s" % conf.port if conf.port not in (None, 80, 443) else "") if conf.path is not None else ("%s:%s" % (conf.port, conf.dbmsDb) if conf.direct else conf.port), key, HASHDB_MILESTONE_VALUE))  # Note: in case of direct connection, database (e.g. SQLite file) is part of the key (likewise the non-default port of the web server)
+        _ = _getHashDBKey(key)
         retVal = conf.hashDB.retrieve(_, unserialize) if kb.resumeValues and not (checkConf and any((conf.flushSession, conf.freshQueries))) else None
 
         if not kb.inferenceMode and not kb.fileReadMode and isinstance(retVal, six.string_types) and any(_ in retVal for _ in (PARTIAL_VALUE_MARKER, PARTIAL_HEX_VALUE_MARKER)):

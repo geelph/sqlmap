@@ -16,7 +16,9 @@ import time
 from lib.core.common import Backend
 from lib.core.common import getSafeExString
 from lib.core.common import hashDBRetrieve
+from lib.core.common import hashDBWrite
 from lib.core.common import intersect
+from lib.core.common import isCsrfHeader
 from lib.core.common import isNumPosStrValue
 from lib.core.common import normalizeUnicode
 from lib.core.common import openFile
@@ -44,6 +46,7 @@ from lib.core.enums import HTTPMETHOD
 from lib.core.enums import MKSTEMP_PREFIX
 from lib.core.enums import PLACE
 from lib.core.enums import POST_HINT
+from lib.core.exception import SqlmapConnectionException
 from lib.core.exception import SqlmapFilePathException
 from lib.core.exception import SqlmapGenericException
 from lib.core.exception import SqlmapMissingPrivileges
@@ -477,7 +480,7 @@ def _setRequestParams():
             logger.warning(warnMsg)
 
     if conf.csrfToken:
-        if not any(re.search(conf.csrfToken, ' '.join(_), re.I) for _ in (conf.paramDict.get(PLACE.GET, {}), conf.paramDict.get(PLACE.POST, {}), conf.paramDict.get(PLACE.COOKIE, {}))) and not re.search(r"\b%s\b" % conf.csrfToken, "%s %s" % (conf.data or "", conf.parameters.get(PLACE.GET) or "")) and not any(re.search(r"\A%s\Z" % conf.csrfToken, _[0], re.I) for _ in conf.httpHeaders) and conf.csrfToken not in conf.paramDict.get(PLACE.COOKIE, {}) and not any(re.search(conf.csrfToken, _, re.I) for _ in conf.paramDict.get(PLACE.URI, {}).values()):
+        if not any(re.search(conf.csrfToken, ' '.join(_), re.I) for _ in (conf.paramDict.get(PLACE.GET, {}), conf.paramDict.get(PLACE.POST, {}), conf.paramDict.get(PLACE.COOKIE, {}))) and not re.search(r"\b%s\b" % conf.csrfToken, "%s %s" % (conf.data or "", conf.parameters.get(PLACE.GET) or "")) and not any(re.search(r"\A%s\Z" % conf.csrfToken, _[0], re.I) or isCsrfHeader(_[0], conf.csrfToken._original) for _ in conf.httpHeaders) and conf.csrfToken not in conf.paramDict.get(PLACE.COOKIE, {}) and not any(re.search(conf.csrfToken, _, re.I) for _ in conf.paramDict.get(PLACE.URI, {}).values()):
             errMsg = "anti-CSRF token parameter '%s' not " % conf.csrfToken._original
             errMsg += "found in provided GET, POST, Cookie or header values"
             raise SqlmapGenericException(errMsg)
@@ -510,7 +513,28 @@ def _setHashDB():
         errMsg = "directory of the provided session file '%s' does not exist" % conf.sessionFile
         raise SqlmapFilePathException(errMsg)
 
-    if conf.flushSession:
+    if conf.flushSession and conf.api:                                      # Note: session file is shared between all targets from the same host, hence only data of the current one gets abandoned
+        conf.hashDB = HashDB(conf.hashDBFile)
+        target = (conf.hashDBFile, conf.hostname, conf.path, conf.port, conf.get("dbmsDb"))
+        kb.milestone = None
+
+        try:
+            if target not in kb.flushed:
+                logger.info("flushing session data of the current target")
+                hashDBRetrieve(HASHDB_KEYS.MILESTONE)                       # Note: check for an unusable session file
+                kb.flushed.add(target)
+                conf.hashDB.milestone = kb.milestone = getUnicode(randomStr())   # Note: same type as when read back (as it is a part of the hashed keys)
+                if conf.direct:
+                    storeMilestone()
+            else:
+                conf.hashDB.milestone = hashDBRetrieve(HASHDB_KEYS.MILESTONE)
+            return
+        except SqlmapConnectionException:                                   # Note: unusable session file
+            conf.hashDB = None
+
+    if conf.flushSession and conf.hashDBFile not in kb.flushed:
+        kb.flushed.add(conf.hashDBFile)
+
         if os.path.exists(conf.hashDBFile):
             if conf.hashDB:
                 conf.hashDB.closeAll()
@@ -531,6 +555,18 @@ def _setHashDB():
                     pass
 
     conf.hashDB = HashDB(conf.hashDBFile)
+    conf.hashDB.milestone = hashDBRetrieve(HASHDB_KEYS.MILESTONE)
+
+def storeMilestone():
+    """
+    Abandons the old session data of the current target (Note: only once the target responds, as otherwise it would be lost for nothing)
+    """
+
+    if kb.milestone:
+        conf.hashDB.milestone = None                                        # Note: that one itself has to be found without knowing it
+        hashDBWrite(HASHDB_KEYS.MILESTONE, kb.milestone)
+        conf.hashDB.flush()
+        conf.hashDB.milestone, kb.milestone = kb.milestone, None
 
 def _resumeHashDBValues():
     """
@@ -772,6 +808,9 @@ def _createTargetDirs():
         conf.outputPath = tempDir
 
     conf.outputPath = getUnicode(conf.outputPath)
+
+    if conf.get("dumper"):
+        conf.dumper.flush()                                                 # Note: findings of the previous target have to be older than the 'target.txt' of the current one
 
     try:
         with openFile(os.path.join(conf.outputPath, "target.txt"), "w+") as f:

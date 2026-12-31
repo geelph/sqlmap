@@ -19,7 +19,7 @@ from lib.core.enums import OS
 from thirdparty import six
 
 # sqlmap version (<major>.<release>[.<commit>])
-VERSION = "1.10.12.479"
+VERSION = "1.10.12.495"
 TYPE = "dev" if VERSION.count('.') > 1 else "stable"
 TYPE_COLORS = {"dev": 33, "stable": 90, "pip": 34}
 VERSION_STRING = "sqlmap/%s#%s" % (VERSION, TYPE)
@@ -312,6 +312,12 @@ BACKDOOR_RUN_CMD_TIMEOUT = 5
 
 # Number of seconds to wait for thread finalization at program end
 THREAD_FINALIZATION_TIMEOUT = 1
+
+# Number of seconds given to a run stopped by the REST API (or user interfaces) to store what was retrieved so far
+TERMINATE_TIMEOUT = 30
+
+# Maximum number of (system) databases to be excluded by their names without checking which of them exist
+MAX_EXCLUDED_DBS = 20
 
 # Maximum number of techniques used in inject.py/getValue() per one value
 MAX_TECHNIQUES_PER_VALUE = 2
@@ -1786,6 +1792,18 @@ RESTAPI_UNSUPPORTED_OPTIONS = ("sqlShell", "wizard", "evalCode", "alert", "prepr
 
 # Environment variable used (by the user interfaces) to request storing of the regular console output along with the log messages in API runs
 CONSOLE_LOG_ENV = "SQLMAP_CONSOLE_LOG"
+
+# Maximum number of (hashed) words describing the tested page (used only by the user interfaces)
+MAX_PAGE_WORDS = 256
+
+# Number of blank rows after which it is checked that the (user provided) query is valid at all (e.g. misspelled name of a column)
+BLANK_ROWS_CHECK = 5
+
+# Number of rows without any answer after which the technique is considered as not usable for the (user provided) query
+MAX_FAILED_ROWS = 10
+
+# Similarity of words under which the original page is considered to be changed in the meantime (e.g. expired session)
+MIN_UNCHANGED_SIMILARITY = 0.8
 
 # Level used for marking the regular console output stored along with the log messages
 CONSOLE_LOG_LEVEL = "OUTPUT"

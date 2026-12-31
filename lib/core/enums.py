@@ -320,6 +320,7 @@ class HASHDB_KEYS(object):
     KB_INJECTIONS = "KB_INJECTIONS"
     KB_ERROR_CHUNK_LENGTH = "KB_ERROR_CHUNK_LENGTH"
     KB_XP_CMDSHELL_AVAILABLE = "KB_XP_CMDSHELL_AVAILABLE"
+    MILESTONE = "MILESTONE"
     OS = "OS"
 
 class REDIRECTION(object):
@@ -433,6 +434,10 @@ class CONTENT_TYPE(object):
     PROCEDURES = 27
     LINKS = 28
     AUDIT = 29
+    FINDINGS = 30
+    RECORDS = 31
+    PAGE = 32
+    SQL_ROWS = 33
 
 class CONTENT_STATUS(object):
     IN_PROGRESS = 0
@@ -477,6 +482,7 @@ class TIMEOUT_STATE(object):
 class HINT(object):
     PREPEND = 0
     APPEND = 1
+    PADDING = 2
 
 class FUZZ_UNION_COLUMN:
     STRING = "<string>"
