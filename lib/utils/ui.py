@@ -177,7 +177,7 @@ PROOF_REGEX = r"(?s)\A(sqlmap (?:could NOT prove|proved) exploitation of [^\n]+)
 AUDIT_REGEXES = (
     ("incomplete", r"\Atesting for SQL injection on (?:(.+?) )?parameter '(.+)'\Z"),
     ("clean", r"\A(?:(.+?) )?parameter '(.+)' does not seem to be injectable\Z"),
-    ("incomplete", r"\Atesting (?:%s)(?: injection)? on (?:(.+?) )?parameter '(.+)'\Z" % "|".join(re.escape(FLAWS[_]["label"]) for _ in NONSQL_TECHNIQUES)),
+    ("incomplete", r"\Atesting (?:%s)(?: injection| filter leak)? on (?:(.+?) )?parameter '(.+)'\Z" % "|".join(re.escape(FLAWS[_]["label"]) for _ in NONSQL_TECHNIQUES)),
     ("incomplete", r"\Atesting (?:mutation )?(argument) (\S+\(\w+:\))"),
     ("incomplete", r"\Atesting XXE injection on the (XML) (request body)"),
     ("incomplete", r"\Afound a (JSON Web Token) in the (.+?) \("),
@@ -188,7 +188,7 @@ AUDIT_REGEXES = (
 HISTORY_REGEX = r"(?m)^sqlmap (?:identified|resumed) the following injection point|^\[?\{.*'place': "
 
 # The same for the other kinds of flaws
-FLAW_REGEX = r"(?m)^    Type: ((?:%s) injection|SSTI)$" % "|".join(re.escape(FLAWS[_]["label"]) for _ in NONSQL_TECHNIQUES)
+FLAW_REGEX = r"(?m)^    Type: ((?:%s) (?:injection|filter leak)|SSTI)$" % "|".join(re.escape(FLAWS[_]["label"]) for _ in NONSQL_TECHNIQUES)
 
 # Targets scanned from the user interface (inside of the output directory)
 HISTORY_FILE = "targets.json"
@@ -2699,7 +2699,7 @@ def describeRequest(target, injection, payload, options):
     replaced = False
     separator = {"query": "&", "body": "&" if form else None, "cookie": ";"}.get(part)
 
-    if separator:
+    if separator and injection.get("engine") != "orm":                     # Note: there, payload has all of the parameters
         regex = r"(?s)(?:\A|%s\s*)%s=(.*?)(?=%s\s*[^=%s\s]+=|\Z)" % (separator, re.escape(name), separator, separator)
         old, new = re.search(regex, original), re.search(regex, payload)
         if old and new:
@@ -3625,7 +3625,7 @@ class Engine(object):
     def __init__(self, parser):
         self.groups = getOptionGroups(parser)
         self.workspaces = []
-        self.directory = tempfile.mkdtemp(prefix="sqlmapui")               # Note: accessible to the current user only
+        self.directory = tempfile.mkdtemp(prefix="sqlmapui-", suffix="-%d" % os.getpid())   # Note: accessible to the current user only
         self._closed = threading.Event()
         self._lock = threading.Lock()
 
