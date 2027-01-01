@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 
 """
-Copyright (c) 2006-2026 sqlmap developers (https://sqlmap.org)
+Copyright (c) 2006-2027 sqlmap developers (https://sqlmap.org)
 See the file 'LICENSE' for copying permission
 """
 
@@ -210,6 +210,10 @@ class Custom(object):
 
             if query.lower() in ("x", "q", "exit", "quit"):
                 break
+
+            if query.lower() in ("?", "help"):
+                logger.info("enter an SQL statement (e.g. 'SELECT 1'), or 'x' to quit")
+                continue
 
             queries = splitStatements(query)
             if not all(self._isSelect(_) for _ in queries):     # Note: (e.g.) variables are shared between the statements

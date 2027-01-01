@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 
 """
-Copyright (c) 2006-2026 sqlmap developers (https://sqlmap.org)
+Copyright (c) 2006-2027 sqlmap developers (https://sqlmap.org)
 See the file 'LICENSE' for copying permission
 
 Anti-bot challenge handling (lib/request/antibot.py): Anubis proof-of-work solvers, challenge recognition,
@@ -343,6 +343,22 @@ class TestGetPage(unittest.TestCase):
         page, _, code = Connect.getPage(raise404=False)
         self.assertEqual(code, 403)
         self.assertTrue(kb.browserFailed)
+
+    @unittest.skipIf(os.name == "nt", "needs a shell script")
+    def test_browser_is_started_again(self):
+        self.server.mode = "js"
+        conf.browser = True
+        directory = tempfile.mkdtemp()
+        try:
+            kb.browserPath = os.path.join(directory, "browser")
+            with open(kb.browserPath, "w") as f:
+                f.write("#!/bin/sh\necho >>'%s/starts'\nexit 1\n" % directory)
+            os.chmod(kb.browserPath, 0o755)
+            Connect.getPage(raise404=False)
+            with open(os.path.join(directory, "starts")) as f:
+                self.assertEqual(len(f.readlines()), 2)
+        finally:
+            shutil.rmtree(directory)
 
     @unittest.skipUnless(antibot.findBrowser(), "no Chrome/Chromium (based) browser available")
     def test_browser(self):

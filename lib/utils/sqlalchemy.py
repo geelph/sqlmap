@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 
 """
-Copyright (c) 2006-2026 sqlmap developers (https://sqlmap.org)
+Copyright (c) 2006-2027 sqlmap developers (https://sqlmap.org)
 See the file 'LICENSE' for copying permission
 """
 
@@ -144,6 +144,9 @@ class SQLAlchemy(GenericConnector):
             self.printConnected()
         else:
             raise SqlmapMissingDependence("SQLAlchemy not available (e.g. 'pip%s install SQLAlchemy')" % ('3' if six.PY3 else ""))
+
+    def cancel(self, connection=None):
+        GenericConnector.cancel(self, connection or self.connector.connection.connection)
 
     def close(self):
         try:

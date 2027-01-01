@@ -16,7 +16,7 @@ cat > "$TMP_DIR/setup.py" << EOF
 #!/usr/bin/env python
 
 """
-Copyright (c) 2006-2026 sqlmap developers (https://sqlmap.org)
+Copyright (c) 2006-2027 sqlmap developers (https://sqlmap.org)
 See the file 'LICENSE' for copying permission
 """
 
@@ -65,7 +65,7 @@ cat > sqlmap/__init__.py << EOF
 #!/usr/bin/env python
 
 """
-Copyright (c) 2006-2026 sqlmap developers (https://sqlmap.org)
+Copyright (c) 2006-2027 sqlmap developers (https://sqlmap.org)
 See the file 'LICENSE' for copying permission
 """
 
@@ -98,6 +98,15 @@ Screenshots
 
 .. figure:: https://raw.github.com/wiki/sqlmapproject/sqlmap/images/sqlmap_screenshot.png
    :alt: Screenshot
+
+The same target in the graphical user interface, which opens in the web browser (new in version 2.0):
+
+::
+
+    sqlmap --gui
+
+.. figure:: https://raw.github.com/wiki/sqlmapproject/sqlmap/images/sqlmap_gui_findings.png
+   :alt: Graphical user interface
 
 
 You can visit the `collection of
@@ -141,6 +150,18 @@ To get a list of all options and switches use:
 ::
 
     sqlmap -hh
+
+To use the graphical user interface (in the web browser) use:
+
+::
+
+    sqlmap --gui
+
+To use the textual user interface (inside of the terminal) use:
+
+::
+
+    sqlmap --tui
 
 You can find a sample run `here <https://asciinema.org/a/46601>`__. To
 get an overview of sqlmap capabilities, a list of supported features, and a

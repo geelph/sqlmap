@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 
 """
-Copyright (c) 2006-2026 sqlmap developers (https://sqlmap.org)
+Copyright (c) 2006-2027 sqlmap developers (https://sqlmap.org)
 See the file 'LICENSE' for copying permission
 """
 
@@ -1044,12 +1044,12 @@ def server(host=RESTAPI_DEFAULT_ADDRESS, port=RESTAPI_DEFAULT_PORT, adapter=REST
             eventlet.monkey_patch()
         logger.debug("Using adapter '%s' to run Bottle" % adapter)
         run(host=host, port=port, quiet=True, debug=True, server=adapter, **({"handler_class": _RequestHandler} if adapter == "wsgiref" else {}))
-    except socket.error as ex:
+    except (socket.error, OverflowError) as ex:                            # Note: e.g. no permissions, unknown host or an invalid port
         if "already in use" in getSafeExString(ex):
             logger.error("Address already in use ('%s:%s')" % (host, port))
-            return False
         else:
-            raise
+            logger.critical("unable to run the server at '%s:%s' ('%s')" % (host, port, getSafeExString(ex)))
+        return False
     except ImportError:
         if adapter.lower() not in server_names:
             errMsg = "Adapter '%s' is unknown. " % adapter

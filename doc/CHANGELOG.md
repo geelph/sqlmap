@@ -1,6 +1,7 @@
-# Version 2.0 (WIP)
+# Version 2.0 (2027-01-01)
 
-* [View changes](https://github.com/sqlmapproject/sqlmap/compare/1.10...master)
+* [View changes](https://github.com/sqlmapproject/sqlmap/compare/1.10...2.0)
+* [View issues](https://github.com/sqlmapproject/sqlmap/milestone/12?closed=1)
 
 ## Injection techniques
 
@@ -17,6 +18,18 @@
 * Added the switch `--xxe`. It tests for XML External Entity injection. It uses in-band, error-based, and out-of-band channels. The options `--oob-server` and `--oob-token` set your own out-of-band server.
 * Added the switch `--jwt`. It examines JSON Web Tokens for weak keys and for injection in the claims.
 * sqlmap now offers to get around a WAF/IPS on its own. Once it identifies one and the ordinary payloads come back blocked, it drops the scanner fingerprint and tries the tamper scripts that suit that WAF, and it keeps the first one that brings the injection back.
+
+## User interfaces
+
+* Rewrote the switch `--gui`. It used to be a window with a form for the options. It is now a complete application in the web browser, for everything from the first request to the final report. It is served only from your own computer, and a token protects it. It needs no additional packages. It has a light and a dark theme.
+* A scan starts from whatever you have: a URL, a raw HTTP request, a command from "Copy as cURL" in the browser, a sqlmap command, a configuration file, or a database address. `--gui` also opens recorded traffic (HAR, Burp) and OpenAPI specifications, and it asks which of the hosts and requests to test.
+* Each finding in `--gui` comes with an explanation in plain words: the path of the attack, the request with the payload marked in it, what is within reach, and the CVSS score (3.1 and 4.0) with the reason for each metric. The score counts only what the scan has shown.
+* `--gui` shows how to fix the flaw: the vulnerable statement (the real one, when the database gives it), the vulnerable and the fixed code in the language of the site, and the further steps (e.g. a temporary WAF rule). One click checks if the flaw can still be found. The answer is 'Not found anymore', because a filter can hide the flaw too, or 'Couldn't tell' when the page looks different, asks for a login, or refuses the requests.
+* `--gui` has a browser for the data. Pick a database and a table, filter the rows with a condition, look for columns in all databases, crack the hashes, and save the rows as CSV or JSON. Only what you open is retrieved from the target. It can also run SQL queries, read files, and run commands, where the target allows that.
+* `--gui` makes evidence and reports: the proof with its requests and responses, the finding as Markdown for a ticket, a report in one HTML file, and one report on all of the targets.
+* All of that also works for the flaws other than SQL injection (e.g. LDAP injection, template injection, XXE, ORM filter leak, or a weak JSON Web Token), and one scan can look for several of them.
+* Rewrote the switch `--tui`. It offers the same scans, findings, fixes, data, and reports inside of the terminal (e.g. over SSH).
+* `--gui` and `--tui` store each scan (the results, the log, the date and the version). A stored scan can be opened and reported at any time, without a new request to the target. A finding stays, with its date, also when a later scan does not find it. The files are in the directory `.scans` of the output directory, only the current user can read them, and they hold the used options (e.g. cookies) and the retrieved data. A target can be forgotten, and `--purge` removes everything.
 
 ## Speed
 
@@ -68,7 +81,7 @@
 * Added a boolean-based blind payload for the MySQL ORDER BY clause.
 * The option `--suffix` now also applies to the DNS exfiltration queries.
 * Added out-of-band DNS channels for H2 and ClickHouse.
-* The option `--dns-domain` now also accepts the value `interactsh`. sqlmap then uses a public interactsh server, so you do not need your own domain.
+* The option `--dns-domain` now also accepts the value `interactsh`. sqlmap then uses a public interactsh server, so you do not need your own domain. It needs the optional package `pycryptodome`.
 * Added PostgreSQL command execution through a PL extension.
 * Added the running of non-query statements without stacked queries through a gadget. On PostgreSQL, when the `dblink` extension is there and the current user can run it, `--sql-query`, `--file-write`, `--os-cmd`, and `--os-shell` now work from a plain (e.g. boolean-based) injection point.
 * Added file read and file write support for SQLite through the `fileio` extension functions `readfile` and `writefile`.
@@ -104,6 +117,7 @@
 * Hardened the Brotli and the Zstandard decoders against hostile input.
 * The target can no longer send control characters (e.g. escape sequences) to your terminal.
 * sqlmap no longer sends the credentials to a different host after a redirection.
+* The option `--tor-type` no longer accepts the value `HTTPS`. It used to end as SOCKS4, so the name of the target was resolved outside of Tor.
 
 ## Correctness
 
@@ -112,6 +126,8 @@
 * sqlmap no longer loses the retrieved data when the session file is locked, when the disk is full, or after Ctrl+C.
 * The REST API now reports the errors of a scan in `error`, as `--report-json` does. An inactive connection no longer blocks the server.
 * sqlmap now warns about each unknown option in a configuration file.
+* sqlmap now warns about each argument that does not belong to any option (e.g. `users` in `--dump users`, which dumps everything).
+* The switch `--update` of the PyPI package now updates the Python environment that runs sqlmap. Note: in versions before 1.10.7, `--update` can keep printing dots after a big update is already done. In that case, press Ctrl+C.
 * When sqlmap is used as a library, the relative paths now start from the current directory.
 * Made the boolean inference more reliable when the network has much jitter.
 * Added automatic recovery when the page charset and the data charset do not agree.
@@ -200,7 +216,7 @@
 * Corrected the dumps on DBMSes without row numbers (e.g. Microsoft Access) and with `--force-pivoting`. Duplicate rows, and rows without a unique column, were lost.
 * Corrected the injection into the values of INSERT and UPDATE. Some of its boundaries were not valid SQL until sqlmap knew the back-end DBMS.
 * Corrected the option `--dbms`. An error message from the target could override it. Also, SAP HANA errors were reported as SAP MaxDB.
-* Corrected the connections made in advance. sqlmap could use one that the server had already closed, and then report that it cannot connect.
+* Corrected the connections made in advance. sqlmap could use one that the server had already closed, and then report that it cannot connect. Also, a web server that handles only one connection at a time could stop responding.
 * Corrected SAP MaxDB, now tested on a real one: `--tables` and the dumps cover all schemas, LONG and BYTE columns can be dumped (UNION), underscores and non-ASCII characters are kept, and `--hostname` works.
 * Corrected the dumps of columns with short uppercase names (e.g. `A`) on DBMSes without row numbers and with `--force-pivoting`. The values came back blank or wrong.
 * When the column names can't be read, the option `-C` now makes sqlmap check only the given columns.
@@ -242,16 +258,12 @@
 * sqlmap now finds the time-based injection in the text values of the `INSERT` and `UPDATE` statements for MySQL (e.g. a logged `User-Agent`) at the default level.
 * The option `--csrf-token` now also refreshes a token that a cookie carries and a request header sends back, such as the cookie `XSRF-TOKEN` with the header `X-XSRF-TOKEN` (Laravel, Angular, Axios) or `csrftoken` with `X-CSRFToken` (Django).
 * The option `-d` now runs the SQLite statements `ATTACH DATABASE` and `DETACH DATABASE`. Before, they failed with a syntax error.
+* Corrected the option `--timeout` with the option `-d`. On PostgreSQL, sqlmap still waited for the end of the slow query. It now stops the query and continues.
 
 ## Changed behavior
 
 * The option `-X` now sets the HTTP method, the same as `--method`. Its old function (the identifiers that sqlmap must not enumerate) is now in the option `--exclude`.
 * Removed the switches `--keep-alive` and `--predict-output`. sqlmap now does both on its own.
-* The user interfaces `--gui` and `--tui` are rewritten. `--gui` is now a web page that is served locally. It asks for a token. It gives a CVSS score with the reason for each metric, and it counts only what the scan has shown. It also shows how to fix the flaw: the vulnerable statement, the vulnerable and the fixed code in the language of the site, and the further steps. One click checks if the flaw is fixed. All of that also works for the flaws other than SQL injection (e.g. LDAP injection, template injection, XXE, or a weak JSON Web Token), and one scan can look for several of them. `--gui` also opens recorded traffic (HAR, Burp) and OpenAPI specifications, asks which of the hosts and requests to test, and makes one report on all of the targets.
-* `--gui` and `--tui` store each scan (the results, the log, the date and the version). A stored scan can be opened and reported at any time, without a new request to the target. A finding stays, with its date, also when a later scan does not find it. The files are in the directory `.scans` of the output directory, only the current user can read them, and they hold the used options (e.g. cookies) and the retrieved data. A target can be forgotten, and `--purge` removes everything.
-* `--gui` tells during the scan that the page asks for a login. It also shows the requests and responses of the proof, and a click on the row number shows the whole row.
-* The check for a fixed flaw in `--gui` now says 'Not found anymore', because a filter can hide the flaw too. It says 'Couldn't tell' when the page looks different, asks for a login, or refuses the requests.
-* 'Reload' in `--gui` now reads the rows from the target again, instead of the stored ones. A filter no longer throws away the whole table that is already there. The results of a custom SQL query keep their columns apart, also when a value has a comma.
 * The switch `--flush-session` no longer deletes the results of the previous targets from the same host in the same run (e.g. with `-m`). In `--gui`, `--tui` and the REST API it clears only the current page, and not the whole host.
 * With several targets, sqlmap no longer skips the other forms of a page (e.g. a POST request) after it has found an injection in one of them.
 * The option `--report-json` and the REST API now also contain the findings and the data of the non-SQL switches (e.g. `--nosql`).

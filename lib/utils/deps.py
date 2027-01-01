@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 
 """
-Copyright (c) 2006-2026 sqlmap developers (https://sqlmap.org)
+Copyright (c) 2006-2027 sqlmap developers (https://sqlmap.org)
 See the file 'LICENSE' for copying permission
 """
 
@@ -87,6 +87,20 @@ def checkDependencies():
         warnMsg += "'https://github.com/fortra/impacket'"
         logger.warning(warnMsg)
         missing_libraries.add('python-impacket')
+
+    try:
+        try:
+            __import__("Cryptodome")
+        except ImportError:
+            __import__("Crypto")
+        debugMsg = "'pycryptodome' third-party library is found"
+        logger.debug(debugMsg)
+    except ImportError:
+        warnMsg = "sqlmap requires 'pycryptodome' third-party library for "
+        warnMsg += "option '--dns-domain=interactsh' and for out-of-band part of "
+        warnMsg += "switch '--xxe'. Download from 'https://pypi.org/project/pycryptodome/'"
+        logger.warning(warnMsg)
+        missing_libraries.add('pycryptodome')
 
     if IS_WIN:
         try:
