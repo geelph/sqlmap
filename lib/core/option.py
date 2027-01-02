@@ -2991,10 +2991,22 @@ def _basicOptionValidation():
             errMsg = "value for option '%s' must be a finite non-negative number" % option
             raise SqlmapSyntaxException(errMsg)
 
-    for option, value in (("--csrf-retries", conf.csrfRetries), ("--crawl", conf.crawlDepth), ("--retries", conf.retries)):
+    for option, value in (("--csrf-retries", conf.csrfRetries), ("--crawl", conf.crawlDepth), ("--retries", conf.retries), ("--jitter", conf.jitter), ("--proxy-freq", conf.proxyFreq), ("--safe-freq", conf.safeFreq)):
         if value is not None and value < 0:
             errMsg = "value for option '%s' must be a non-negative integer" % option
             raise SqlmapSyntaxException(errMsg)
+
+    if conf.googlePage is not None and not (isinstance(conf.googlePage, int) and conf.googlePage > 0):
+        errMsg = "value for option '--gpage' must be an integer value greater than zero (>0)"
+        raise SqlmapSyntaxException(errMsg)
+
+    if conf.code is not None and not (isinstance(conf.code, int) and 100 <= conf.code <= 999):  # Note: non-standard ones are being used too (e.g. 999 by LinkedIn)
+        errMsg = "value for option '--code' must be an HTTP status code from range [100, 999]"
+        raise SqlmapSyntaxException(errMsg)
+
+    if conf.verbose is not None and not (isinstance(conf.verbose, int) and 0 <= conf.verbose <= 6):
+        errMsg = "value for option '-v' (verbose) must be an integer value from range [0, 6]"
+        raise SqlmapSyntaxException(errMsg)
 
     if conf.level is not None and not (isinstance(conf.level, int) and conf.level >= 1 and conf.level <= 5):
         errMsg = "value for option '--level' must be an integer value from range [1, 5]"
